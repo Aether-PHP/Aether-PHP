@@ -42,16 +42,4 @@ final class Pipeline {
 
         $pipeline();
     }
-
-    /***
-     * @param array $_middlewares
-     * @param callable $_finalHandler
-     *
-     * @return void
-     */
-    public static function _runForRoute(array $_middlewares, callable $_finalHandler) : void {
-
-
-        self::_run($_middlewares, $_finalHandler);
-    }
 }

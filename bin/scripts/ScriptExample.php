@@ -20,7 +20,7 @@
  *  → https://github.com/Aether-PHP/Aether-PHP
  *
 */
-namespace Aether\Modules\AetherCLI\bin\scripts;
+namespace bin\scripts;
 
 use Aether\Modules\AetherCLI\Cli\CliColorEnum;
 use Aether\Modules\AetherCLI\Script\BaseScript;

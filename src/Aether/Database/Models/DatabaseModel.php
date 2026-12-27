@@ -24,8 +24,6 @@ declare(strict_types=1);
 
 namespace Aether\Database\Models;
 
-use Aether\Database\QueryBuilder;
-
 
 abstract class DatabaseModel {
 

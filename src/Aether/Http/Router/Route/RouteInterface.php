@@ -47,4 +47,11 @@ interface RouteInterface {
      * @return
      */
     public function _getCallable();
+
+    /**
+     * Get Route's middlewares list
+     *
+     * @return array
+     */
+    public function _getMiddlewares() : array;
 }

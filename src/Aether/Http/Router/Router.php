@@ -106,7 +106,7 @@ final class Router {
         $callable = $route->_getCallable();
 
         # - Middlewares wrapper
-        Pipeline::_runForRoute($route->_getMiddlewares(), function () use ($_params, $matches, $callable){
+        Pipeline::_run($route->_getMiddlewares(), function () use ($_params, $matches, $callable){
 
             foreach($_params as $key => $value){
                 if ($key != 0)
