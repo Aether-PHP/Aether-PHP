@@ -24,12 +24,11 @@ declare(strict_types=1);
 
 namespace Aether;
 
-use Aether\Config\ProjectConfig;
 use Aether\Http\Router\Controller\ControllerGateway;
 use Aether\Http\Session\SessionHandler;
+use Aether\Middleware\MiddlewareInterface;
 use Aether\Middleware\Pipeline;
 use Aether\Service\ServiceManager;
-use App\App;
 
 /*
  * Pure PHP 8.3+ framework built from scratch.
@@ -42,48 +41,23 @@ use App\App;
  * → https://www.linkedin.com/in/alexvsn/
  * → https://dawnless.me
  */
-class Aether {
+class Aether extends Kernel {
 
-    /** @var string $_globalAppState */
-    public static string $_globalAppState = "DEV";
 
-    /** @var ServiceManager $_services */
-    private static ServiceManager $_services;
-
-    /** @var array $_middlewares */
+    /** @var MiddlewareInterface[] $_middlewares */
     public static array $_middlewares = [];
 
-
-    /**
-     * Aether core init function
-     *
-     * @return void
-     */
-    protected function __init() : void {
-
-        # - Dev Env-related
-        if (self::$_globalAppState === "DEV"){
-            error_reporting(E_ALL);
-            ini_set('display_errors', 1);
-        }
-
-        # - Core helpers
-        include_once __DIR__ . "/Utils/CoreHelperFunctions.php";
-
-        # - .Env File load
-        ProjectConfig::_load();
-
-        # - Session
-        SessionHandler::_load();
-    }
 
     /**
      * Aether core run function
      *
      * @return void
      */
-    protected function _runCore() : void {
-        $this->__init();
+    protected function _runCore(KernelStateEnum $_state) : void {
+        $this->__init(KernelModeEnum::MODE_APP, $_state);
+
+        # - Session
+        SessionHandler::_load();
 
         # - Middlewares Pipeline
         Pipeline::_run(self::$_middlewares, function (){
@@ -91,9 +65,4 @@ class Aether {
             ControllerGateway::_link();
         });
     }
-
-    /**
-     * @return ServiceManager
-     */
-    public static function _getServices() : ServiceManager { return self::$_services ??= new ServiceManager(); }
 }

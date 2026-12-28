@@ -22,13 +22,37 @@
 */
 declare(strict_types=1);
 
-namespace Aether;
+namespace Aether\Balancer\Strategy;
 
-final class Factory {
+use Aether\Balancer\Backend;
+use Aether\Balancer\BackendPool;
+use Aether\Cache\Adapter\CacheAdapterEnum;
+use Aether\Cache\CacheFactory;
 
 
-    public function __construct(){
+class RoundRobinStrategy extends AbstractBalancingStrategy {
 
+    public function __construct(BackendPool $_pool){
+        parent::__construct($_pool);
     }
 
+
+    /**
+     * @return Backend
+     */
+    public function _balance() : Backend {
+        $cache = CacheFactory::_get(CacheAdapterEnum::APCU);
+
+        $backends = array_values($this->_getPool()->getPool());
+        $count = count($backends);
+
+        if ($count === 0)
+            throw new \RuntimeException("[LoadBalancer] - ERROR - Backend pool is empty.");
+
+        # - Modulo keeps the index valid even if the pool has shrunk since last request
+        $index = $cache->_get("lb://roundrobin", 0) % $count;
+        $cache->_set("lb://roundrobin", ($index + 1) % $count);
+
+        return $backends[$index];
+    }
 }

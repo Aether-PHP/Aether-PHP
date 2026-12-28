@@ -25,6 +25,7 @@ declare(strict_types=1);
 namespace App;
 
 use Aether\Aether;
+use Aether\KernelStateEnum;
 use Aether\Modules\ModuleFactory;
 
 use Aether\Middleware\Stack\CspMiddleware;
@@ -36,7 +37,7 @@ use Aether\Middleware\Stack\SecurityHeadersMiddleware;
 
 
 /**
- * @class App extending from Aether core : will handle App-related stuff
+ * @class App
  */
 class App extends Aether {
 
@@ -46,6 +47,7 @@ class App extends Aether {
         # - Middlewares load
         self::$_middlewares = [
             MaintenanceMiddleware::class,
+            RatelimitMiddleware::class,
             HttpFilteringMiddleware::class,
             CsrfMiddleware::class,
             SecurityHeadersMiddleware::class,
@@ -55,6 +57,6 @@ class App extends Aether {
         # - Modules load
         ModuleFactory::_load([  ]);
 
-        $this->_runCore();
+        $this->_runCore(KernelStateEnum::STATE_DEV_ENV);
     }
 }

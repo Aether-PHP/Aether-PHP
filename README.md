@@ -22,93 +22,284 @@ The divine secure and lightweight PHP framework
 
 <p align="center">
 A ground-up PHP 8.3+ framework built for security, speed, and surgical precision.<br/>
-No Composer. No runtime dependencies. Just pure HP.
+No Composer. No runtime dependencies. Just pure PHP.
 </p>
 
 ---
 
 ## What is this
 
-Aether is a self-contained backend framework that ships everything needed to build REST APIs, web applications, and SaaS backends in a single directory under 1MB. It has its own autoloader, its own query builder, its own session layer, its own middleware pipeline. Nothing is imported. Everything is strict-typed.
+Aether is a self-contained backend framework that ships everything needed to build REST APIs, web applications and SaaS backends in a single directory under 1MB. It has its own autoloader, query builder, session layer, middleware pipeline and HTTP load balancer. Nothing is imported. Everything is strict-typed.
 
-It is designed to be dropped into any project and run immediately - no package manager, no install step, no configuration ceremony.
+An Aether instance can play one of two roles, both built on the same kernel:
 
 ```
-public/index.php  →  autoload.php  →  Aether::_run()  →  your controllers
+                                        ┌─ Aether        →  sessions → middlewares → router → your controllers
+public/index.php → autoload.php → Kernel┤
+                                        └─ LoadBalancer  →  strategy → backend → proxied response
 ```
+
+**Contents:** [Quick start](#quick-start) · [Architecture](#architecture) · [Kernel](#kernel-modes-and-states) · [Load balancer](#load-balancer) · [Routing](#routing) · [Middleware](#middleware) · [Database](#database) · [Auth & sessions](#authentication-and-sessions) · [HTTP](#http) · [Cache](#cache) · [Modules](#modules) · [Security](#security-summary)
 
 ---
 
-## Architecture at a Glance
+## Quick start
+
+Interactive installer (picks services and modules, fills `.env`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aether-PHP/Aether-PHP/main/install.sh | bash
+```
+
+Or manually:
+
+```bash
+git clone https://github.com/Aether-PHP/Aether-PHP.git
+cd Aether-PHP
+cp .env.example .env      # then edit it
+php -S localhost:8000 -t public/
+```
+
+No `composer install`. No `npm`. No build step.
+
+**Requirements:** PHP 8.3+, and depending on what you use:
+
+| Extension | Needed for |
+|---|---|
+| APCu | **Always** (`.env` loading, load balancer, rate limiting, route cache) |
+| PDO | Database |
+| cURL | HTTP client, load balancer |
+| Redis | Redis cache adapter |
+
+---
+
+## Architecture
 
 ```
 .
-├── public/             # Web root - index.php + .htaccess
-├── app/App/            # Your application code (controllers, models)
-├── src/Aether/         # Framework core (router, DB, auth, HTTP, security...)
-├── storage/            # Runtime data (sessions, file cache)
-├── bin/                # CLI entry point
-├── tests/              # PHPUnit test suite
-└── benchmarks/         # Boot-time performance tests
+├── public/
+│   ├── index.php            # Entry point : picks the role (App or Balancer)
+│   ├── .htaccess            # Apache front controller
+│   └── views/               # PHP templates
+├── app/App/
+│   ├── App.php              # Application role : middlewares + modules
+│   ├── Balancer.php         # Load balancer role : strategy + backends
+│   └── Controller/          # View controllers, and Api/ for API controllers
+├── src/Aether/
+│   ├── Kernel.php           # Shared boot : state, helpers, .env, services
+│   ├── KernelModeEnum.php   # MODE_APP, MODE_LOADBALANCER...
+│   ├── KernelStateEnum.php  # Environment state (dev, prod, migrating)
+│   ├── Aether.php           # extends Kernel : sessions, middlewares, router
+│   ├── LoadBalancer.php     # extends Kernel : strategy + forwarding
+│   ├── Balancer/            # Backend, BackendPool, ProxyForwarder, Strategy/
+│   ├── Http/                # Router, requests, responses, auth, sessions
+│   └── ...                  # Cache, Database, IO, Middleware, Security, View
+├── modules/                 # Optional modules (AetherCLI, I18n, Analytics...)
+├── bin/                     # CLI entry point and scripts
+├── storage/                 # Sessions and file cache
+├── tests/                   # PHPUnit tests
+├── benchmarks/              # Boot time measurement
+└── install.sh               # Interactive installer
 ```
 
-All services are accessed through a single entry point:
+### Services
+
+Every service is reached through one helper. Each hub is only instantiated on first use:
 
 ```php
-Aether()->_db()       // Database query builder
-Aether()->_http()     // HTTP client & response factory
-Aether()->_cache()    // Cache adapters (APCu, file-based)
-Aether()->_session()  // Session & authentication state
-Aether()->_io()       // File I/O with typed parsers
+Aether()->_db()       // Query builder (MySQL, SQLite)
+Aether()->_http()     // Requests, responses, context, uploaded files
+Aether()->_cache()    // APCu, files, Redis
+Aether()->_session()  // Session and authentication state
+Aether()->_io()       // Files, streams, folders
 Aether()->_config()   // Environment configuration
 ```
 
 ---
 
-## Routing
+## Kernel, modes and states
 
-Routes are declared via PHPDoc annotations directly on controller methods. No route files. No configuration arrays. The framework scans `app/App/Controller/` at boot, reflects each class, and builds the route table automatically.
+`Kernel` holds what every role needs: error reporting, core helpers, `.env` loading and the service manager. `Aether` and `LoadBalancer` extend it and add only their own lifecycle, so a load balancer never starts a session nor builds a route table.
+
+You extend the role you want, then choose it in `public/index.php`:
 
 ```php
-/**
- * [@base] => /api/users
- */
-class UserController extends Controller {
+// app/App/App.php
+class App extends Aether {
 
-    /**
-     * [@method] => GET
-     * [@route] => /{id}
-     */
-    public function show($id) {
-        // GET /api/users/123 → $id = "123" (sanitized)
-    }
+    public function _run() : void {
+        self::$_middlewares = [
+            MaintenanceMiddleware::class,
+            RatelimitMiddleware::class,
+            HttpFilteringMiddleware::class,
+            CsrfMiddleware::class,
+            SecurityHeadersMiddleware::class,
+            CspMiddleware::class
+        ];
 
-    /**
-     * [@method] => POST
-     * [@route] => /
-     * [@middlewares] => AuthMiddleware
-     */
-    public function create() {
-        // POST /api/users - requires authentication
+        ModuleFactory::_load([  ]);
+
+        $this->_runCore(KernelStateEnum::STATE_DEV_ENV);
     }
 }
 ```
 
-- Supports `GET`, `POST`, `PUT`, `DELETE`, `QUERY`
-- Dynamic parameters (`{id}`) are automatically extracted and sanitized
-- Per-route middleware via `[@middlewares]` annotation
-- Compiled route table cached in APCu (1h TTL) for zero-reflection production boots
+```php
+// public/index.php
+require_once '../autoload.php';
+
+$app = new \App\App();          // or new \App\Balancer()
+$app->_run();
+```
+
+The mode is set by the class you extend. The state is passed to `_runCore()`: `STATE_DEV_ENV` displays every PHP error, so **do not use it in production**.
+
+---
+
+## Load balancer
+
+A layer 7 load balancer, written in PHP, that spreads requests over several servers.
+
+```php
+// app/App/Balancer.php
+class Balancer extends LoadBalancer {
+
+    public function _run() : void {
+        $this->_strategy(RoundRobinStrategy::class);
+        $this->_backends([
+            ["name" => "AE-SRV-01", "address" => "10.0.0.2", "port" => 80],
+            ["name" => "AE-SRV-02", "address" => "10.0.0.3", "port" => 80],
+        ]);
+
+        $this->_runCore(KernelStateEnum::STATE_DEV_ENV);
+    }
+}
+```
+
+Then use `new \App\Balancer()` in `public/index.php`.
+
+```
+client → LoadBalancer → strategy picks a Backend from the BackendPool → ProxyForwarder → backend
+```
+
+### Strategies
+
+| Strategy | Status |
+|---|---|
+| `RoundRobinStrategy` | Available. Position shared between requests through APCu. |
+| `WeightedStrategy` | Work in progress, do not use yet |
+| `LeastConnectionsStrategy` | Work in progress, do not use yet |
+
+Write your own by returning a `Backend`:
+
+```php
+class RandomStrategy extends AbstractBalancingStrategy {
+
+    public function _balance() : Backend {
+        $backends = $this->_getPool()->getPool();
+        return $backends[array_rand($backends)];
+    }
+}
+```
+
+### What the forwarder does
+
+- Relays method, URL, headers and body (JSON, forms, file uploads), and streams the response back
+- Always targets a backend from the pool, never follows redirects
+- Rewrites `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Real-IP`, so clients cannot spoof them
+- Strips hop-by-hop headers, `Server` and `X-Powered-By`
+- Rejects malformed or ambiguous requests (400, 405, 413) and reports dead backends (502) or timeouts (504)
+
+### Good to know
+
+- **Print nothing after a forward.** Extra output (`_debug()`, `echo`, benchmarks) corrupts the next response on keep-alive connections. Use `error_log()`.
+- **Keep `public/` free of assets on the balancer**: Apache serves existing files itself instead of forwarding them.
+- **Sessions are stored in local files.** Backends need a shared session folder, otherwise users are logged out when they change server.
+- **Backends see the balancer's IP** in `REMOTE_ADDR`. `RatelimitMiddleware` relies on it, so all visitors would share the same limit.
+- **Uploads**: set `enable_post_data_reading=Off` in the balancer's `php.ini` to relay multipart bodies untouched.
+- Requests are cut after 25 seconds. There is no health check or automatic failover yet, and no WebSocket support.
+
+It fits small projects that want to scale without extra infrastructure. For heavy traffic, prefer nginx or HAProxy.
+
+---
+
+## Routing
+
+Routes are native PHP attributes on controller methods. No route files. Aether scans `app/App/Controller/` and `app/App/Controller/Api/`.
+
+```php
+#[Base( '/api/v1/users' )]
+class UserController extends Controller {
+
+    #[Route( 'GET', '/{id}' )]
+    public function show($id){
+        // GET /api/v1/users/123 → $id = "123" (HTML-escaped)
+        Aether()->_http()->_response()->_json(["id" => $id], 200)->_send();
+    }
+
+    #[Route( 'POST', '/', [ AuthMiddleware::class ] )]
+    public function create(){
+        // Requires a logged in user
+    }
+}
+```
+
+- Methods: `GET`, `POST`, `PUT`, `DELETE`, `QUERY`
+- `#[Base]` and `#[Route]` must be the first attribute of the class or method
+- The third argument of `#[Route]` lists the middlewares of that route
+- With `ENABLE_ROUTE_CACHING=1`, the route table is kept in APCu for one hour. Use `0` during development.
+
+### Views
+
+```php
+#[Route( 'GET', '/' )]
+public function home(){
+    $this->_render("home", ["title" => "Welcome"]);   // public/views/home.php, with $title
+}
+```
+
+Views are plain PHP: escape user data yourself with `htmlspecialchars()`.
+
+---
+
+## Middleware
+
+A middleware implements a single method. Call `$_next()` to continue, or send a response to stop there.
+
+```php
+class LoggingMiddleware implements MiddlewareInterface {
+
+    public function _handle(callable $_next){
+        error_log($_SERVER['REQUEST_METHOD'] . ' ' . $_SERVER['REQUEST_URI']);
+        $_next();
+    }
+}
+```
+
+Register it globally in `App::$_middlewares`, or on a single route.
+
+| Middleware | Behavior |
+|---|---|
+| `RatelimitMiddleware` | Limits requests per IP (`RATELIMIT_MAX_LIMIT`, `RATELIMIT_SECOND_INTERVAL`) |
+| `HttpFilteringMiddleware` | Blocks identical non-GET requests repeated within a second |
+| `CsrfMiddleware` | Exposes a token in the `X-CSRF-Token` response header, expects it back as `csrf_token` in the JSON body |
+| `AuthMiddleware` | Requires a logged in user |
+| `JwtMiddleware` | Requires a valid `Authorization: Bearer` token |
+| `SecurityHeadersMiddleware` | Frame, MIME sniffing, referrer, permissions and cross-origin headers |
+| `CspMiddleware` | Strict same-origin `Content-Security-Policy` |
+| `MaintenanceMiddleware` | Returns 503 when `MAINTENANCE=true` |
 
 ---
 
 ## Database
 
-A fluent query builder over PDO with driver abstraction. Currently ships MySQL and SQLite drivers.
+A fluent query builder over PDO, for MySQL and SQLite.
 
 ```php
-// SELECT with joins, ordering, limits
-$posts = Aether()->_db()->_mysql('blog')
-    ->_table('posts')
+$db = Aether()->_db()->_mysql('blog');      // or ->_sqlite($path)
+
+// SELECT
+$posts = $db->_table('posts')
     ->_select('posts.id', 'posts.title', 'users.name')
     ->_join('users', 'posts.author_id = users.id')
     ->_where('posts.published', 1)
@@ -116,248 +307,181 @@ $posts = Aether()->_db()->_mysql('blog')
     ->_limit(10)
     ->_send();
 
-// INSERT
-Aether()->_db()->_mysql('blog')
-    ->_table('posts')
-    ->_insert('title', 'Hello World')
-    ->_insert('author_id', 1)
-    ->_send();
+// INSERT, UPDATE, DELETE
+$db->_table('posts')->_insert('title', 'Hello')->_insert('author_id', 1)->_send();
+$db->_table('posts')->_set('title', 'Updated')->_where('id', 42)->_send();
+$db->_table('posts')->_delete()->_where('id', 42)->_send();
 
-// UPDATE with WHERE
-Aether()->_db()->_mysql('blog')
-    ->_table('posts')
-    ->_set('title', 'Updated Title')
-    ->_where('id', 42)
-    ->_send();
-
-// EXISTS check
-$taken = Aether()->_db()->_mysql('app')
-    ->_table('users')
-    ->_exist()
-    ->_where('email', 'john@example.com')
-    ->_send(); // returns bool
-
-// COUNT
-$total = Aether()->_db()->_mysql('app')
-    ->_table('users')
-    ->_count('id')
-    ->_where('active', 1)
-    ->_send(); // returns int
-
-// Raw SQL
-$result = Aether()->_db()->_mysql('app')
-    ->_raw("SELECT VERSION()");
+// EXISTS (bool) and COUNT (int)
+$taken = $db->_table('users')->_exist()->_where('email', $email)->_send();
+$total = $db->_table('users')->_count('id')->_where('active', 1)->_send();
 ```
 
-All queries use prepared statements. Table/column identifiers are validated against a strict allowlist regex before interpolation.
+Values always go through prepared statements. Never build column names or `_raw()` queries from user input.
 
----
+### Models
 
-## Middleware
-
-A functional pipeline built with `array_reduce`. Middleware classes implement a single method:
+A model loads the rows matching its conditions, and exposes columns as properties:
 
 ```php
-class LoggingMiddleware implements MiddlewareInterface {
-    public function _handle(callable $_next) {
-        // before
-        error_log('[' . date('H:i:s') . '] ' . $_SERVER['REQUEST_URI']);
+class ActiveUsers extends DatabaseModel {
 
-        $_next(); // pass to next middleware or final handler
-
-        // after
+    public function __construct(){
+        parent::__construct(new ModelTemplate('blog', 'users', ['active' => 1]));
     }
 }
+
+(new ActiveUsers())->_map(function ($user){
+    error_log($user->email);
+});
 ```
-
-Register globally in `app/App/App.php`:
-
-```php
-Aether::$_middlewares = [
-    MaintenanceMiddleware::class,
-    RatelimitMiddleware::class,
-    CsrfMiddleware::class,
-    SecurityHeadersMiddleware::class,
-    CorsMiddleware::class,
-];
-```
-
-Or per-route via the `[@middlewares]` annotation on controller methods.
-
-### Built-in middleware
-
-| Middleware | Behavior |
-|---|---|
-| `RatelimitMiddleware` | IP-based throttling. Configurable via `RATELIMIT_MAX_LIMIT` and `RATELIMIT_SECOND_INTERVAL` env vars. |
-| `CsrfMiddleware` | Token validation on state-changing requests. Anti-replay: token regenerates after each successful verify. Exposed via `X-CSRF-Token` header. |
-| `SecurityHeadersMiddleware` | Sets `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`. |
-| `CorsMiddleware` | Cross-origin resource sharing headers. |
-| `MaintenanceMiddleware` | Returns 503 when `MAINTENANCE=true` in `.env`. |
-| `AuthMiddleware` | Rejects unauthenticated requests. |
 
 ---
 
-## Authentication
+## Authentication and sessions
 
-Session-based auth with Argon2ID password hashing. The system provides login, register, and logout gateways out of the box.
+Session-based login with Argon2ID password hashing. The users table schema is in `src/Aether/Http/Auth/db_structure.sql`.
 
 ```php
-// Login
 $gateway = new LoginAuthGateway($email, $password);
-if ($gateway->_tryAuth()) {
-    // session created, user stored
-}
 
-// Check state
-if (Aether()->_session()->_auth()->_isLoggedIn()) {
+if (!$gateway->_tryAuth())
+    error_log($gateway->_getStatus());
+
+if (Aether()->_session()->_auth()->_isLoggedIn()){
     $user = Aether()->_session()->_auth()->_getUser();
-    // $user->uid, $user->username, $user->email, $user->perms
+    $user->_getUsername();
+    $user->_isAdmin();
 }
 
-// Logout
+(new RegisterAuthGateway($username, $email, $password))->_tryAuth();
 (new LogoutAuthGateway())->_tryAuth();
 ```
 
-Auth tables and database are configurable via `.env` (`AUTH_DATABASE_GATEWAY`, `AUTH_TABLE_GATEWAY`). A SQL schema for the users table is included at `src/Aether/Database/Auth/db_structure.sql`.
-
----
-
-## Sessions
-
-Sessions are stored as files in `storage/sessions/` with a security layer that encodes all session values as `base64(data + ":::" + HMAC-SHA256(data, secret))`. This prevents tampering even if session files are leaked.
-
-Configuration:
-- `SESSION_HMAC` - 32-character secret key for HMAC signing
-- `COOKIE_SESSION_TTL` - session lifetime in minutes
-- `SESSION_COOKIE_SECURE` - enforce Secure flag on cookie
-
----
-
-## HTTP Client
-
-An outbound HTTP client with built-in SSRF protection:
+Session values are signed with HMAC-SHA256, so they cannot be altered without the key. They are not encrypted.
 
 ```php
-$request = Aether()->_http()->_request('https://api.example.com/data', HttpMethodEnum::GET);
-$response = $request->_send();
-// $response->_getBody(), $response->_getCode()
+Aether()->_session()->_get()->_setValue('theme', 'dark');
+Aether()->_session()->_get()->_getValue('theme');
 ```
 
-SSRF hardening (enabled by default):
-- Only `http://` and `https://` schemes allowed
-- Private/reserved IP ranges blocked (127.x, 10.x, 192.168.x, etc.)
-- DNS resolution checked - no rebinding bypasses
-- Disable with `HTTP_ALLOW_PRIVATE=1` for internal services
-
-### Response Factory
+### JWT
 
 ```php
+$token = JWToken::_encode(['uid' => 42]);     // lifetime : JWT_TTL
+$payload = JWToken::_decode($token);          // false if invalid or expired
+```
+
+---
+
+## HTTP
+
+```php
+// Responses
 Aether()->_http()->_response()->_json(['ok' => true], 200)->_send();
-Aether()->_http()->_response()->_html($html, 200)->_send();
-Aether()->_http()->_response()->_xml($xml, 200)->_send();
-Aether()->_http()->_response()->_text($text, 200)->_send();
+Aether()->_http()->_response()->_html($html, 200)->_send();   // also _xml, _text, _pdf
+
+// Outbound requests
+$response = Aether()->_http()->_request(HttpMethodEnum::GET, 'https://api.example.com/data')->_send();
+
+if (!is_null($response)){
+    $response->_getStatus();
+    $response->_getBody();
+}
 ```
+
+With `HTTP_ALLOW_PRIVATE=0`, the client refuses private and reserved addresses (SSRF protection). `.env.example` sets it to `1`: **change it to `0`** unless you need to reach internal services.
+
+### Uploaded files
+
+```php
+$file = Aether()->_http()->_file('avatar', ['png', 'jpg'], ['image/png', 'image/jpeg'], 1024 * 1024);
+
+if ($file->_checkExtensions() && $file->_checkMimeTypes() && $file->_checkSize())
+    $file->_save('../storage/' . $file->_genRandomName() . '.img');
+```
+
+The MIME type is the one declared by the client: do not rely on it alone.
 
 ---
 
 ## Cache
 
-Two adapters available:
+Three adapters, one interface:
 
 ```php
-// APCu (in-memory, shared across requests in the same worker)
-Aether()->_cache()->_apcu()->_set('key', $value, 3600);
-Aether()->_cache()->_apcu()->_get('key');
-Aether()->_cache()->_apcu()->_has('key');
+$cache = Aether()->_cache()->_apcu();         // or ->_files(), ->_redis()
 
-// File-based (stored in storage/cache/ as JSON)
-Aether()->_cache()->_files()->_set('key', $data, 300);
-Aether()->_cache()->_files()->_get('key');
+$cache->_set('stats', $value, 3600);          // TTL in seconds, 0 = no expiration
+$cache->_get('stats', 'default');
+$cache->_has('stats');
+$cache->_delete('stats');
 ```
 
-The route table is cached in APCu to skip reflection on subsequent requests.
+---
+
+## Files
+
+```php
+$config = Aether()->_io()->_file('../config.json', IOTypeEnum::JSON)->_readDecoded();
+
+// Line by line, without loading the whole file
+Aether()->_io()->_stream('../big.log', IOTypeEnum::TEXT)->_readEachLine(function ($line, $number){
+    // return false to stop
+});
+```
 
 ---
 
 ## Modules
 
-Pluggable module system with lifecycle hooks. Modules live in `src/Aether/Modules/` and are loaded via `ModuleFactory::_load()`.
+Modules live in `modules/<Name>/src/`, under the `Aether\Modules\<Name>` namespace.
 
 ```php
-class CustomModule extends AetherModule {
-    protected string $_name = 'MyModule';
-    protected float $_version = 1.0;
+// modules/Hello/src/Hello.php
+namespace Aether\Modules\Hello;
 
-    public function _onLoad() {
+use Aether\Modules\AetherModule;
+
+final class Hello extends AetherModule {
+
+    public function __construct(){
+        parent::__construct("Hello", 1.0, "Example module.");
+    }
+
+    public function _onLoad() : void {
         // runs when the module is loaded
     }
 
-    public static function _make(): AetherModule {
-        return new self();
-    }
+    public static function _make() : AetherModule { return new self(); }
 }
 ```
 
-### Included modules
+Enable it in `App.php` with `ModuleFactory::_load([ Hello::class ]);`
 
-- **AetherCLI** - Command-line interface accessible via `php bin/aether`. Argument parsing, colored output, extensible command system.
-- **I18n** - Internationalization via `__('key')` helper. Translation files organized by locale (`lang/en/`, `lang/fr/`).
+| Module | Purpose |
+|---|---|
+| `AetherCLI` | Command-line tool |
+| `I18n` | Translations through the `__()` helper |
+| `Analytics` | Logs HTTP requests to SQLite |
+| `Datastructures` | Work in progress |
 
----
+### CLI
 
-## File I/O
+Run it from the `bin/` folder:
 
-Typed file operations with parser support:
-
-```php
-// JSON
-$data = Aether()->_io()->_file(IOTypeEnum::JSON, 'config.json')->_readDecoded();
-
-// ENV
-$env = Aether()->_io()->_file(IOTypeEnum::ENV, '.env')->_readDecoded();
-
-// Text
-$lines = Aether()->_io()->_file(IOTypeEnum::TEXT, 'log.txt')->_readLines();
+```bash
+cd bin
+php aether make:controller Blog
+php aether make:folder ../storage/exports
+php aether source:db databases/db_schem.json
 ```
 
 ---
 
-## Project Structure
-
-```
-your-project/
-├── public/
-│   ├── index.php                    # Entry point
-│   ├── .htaccess                    # Apache URL rewriting
-│   └── views/                       # PHP template files
-├── app/
-│   └── App/
-│       ├── App.php                  # Middleware + module registration
-│       └── Controller/
-│           ├── HomeController.php   # Your view controllers
-│           └── Api/
-│               └── V1Controller.php # Your API controllers
-├── src/
-│   └── Aether/                      # Framework source (don't edit)
-├── storage/
-│   ├── sessions/                    # Session files
-│   └── cache/                       # File cache
-├── bin/
-│   └── aether                       # CLI entry
-├── autoload.php                     # PSR-4 autoloader (Aether\, App\, modules)
-├── .env                             # Environment configuration
-└── phpunit.xml                      # Test configuration
-```
-
----
-
-## Environment Configuration
-
-Create `.env` from `.env.example`:
+## Environment configuration
 
 ```env
-# Application
-APP_ENV=dev
 PROJECT_NAME=MyApp
 
 # Database
@@ -370,12 +494,13 @@ AUTH_DATABASE_GATEWAY=myapp
 AUTH_TABLE_GATEWAY=users
 
 # Sessions
-COOKIE_SESSION_TTL=120
-SESSION_FOLDER_PATH=../storage/sessions/
-SESSION_HMAC=your-32-char-secret-key-here!!!!
-SESSION_COOKIE_SECURE=1
+COOKIE_SESSION_TTL=10                  # in days
+SESSION_FOLDER_PATH=../storage/sessions
+SESSION_HMAC=long-random-secret
+SESSION_COOKIE_SECURE=1                # 1 on HTTPS, 0 for local HTTP
 
-# Rate limiting
+# Route cache, rate limiting (interval in seconds)
+ENABLE_ROUTE_CACHING=1
 RATELIMIT_SECOND_INTERVAL=60
 RATELIMIT_MAX_LIMIT=100
 
@@ -384,61 +509,52 @@ MAINTENANCE=false
 REDIS_ADDRESS=127.0.0.1
 REDIS_PORT=6379
 
+# JWT (TTL in seconds)
+JWT_SECRET=long-random-secret
+JWT_TTL=3600
+
 # HTTP client
 HTTP_FOLLOW_REDIRECTS=0
 HTTP_ALLOW_PRIVATE=0
 ```
 
----
-
-## Requirements
-
-- PHP 8.3+
-- Apache / Nginx / PHP built-in server
-- PDO extension (for database features)
-- APCu extension (optional, for route caching)
-- cURL extension (for outbound HTTP)
+The comments after values are explanations: do not copy them into your `.env`. The file is cached for 10 minutes: restart PHP to apply a change immediately. Never commit it, and generate secrets with `openssl rand -hex 32`.
 
 ---
 
-## Installation
+## Tests and benchmarks
+
+Unit tests are in `tests/Unit`. PHPUnit is not bundled; once it is installed, run it from the project root:
 
 ```bash
-git clone https://github.com/Aether-PHP/Aether-PHP.git
-cd Aether-PHP
-cp .env.example .env
-# Edit .env with your settings
-php -S localhost:8000 -t public/
+phpunit
 ```
 
-No `composer install`. No `npm`. No build step. It just runs.
+To measure boot time, wrap the run in `public/index.php`:
+
+```php
+$time = \benchmarks\BootTimeBench::_wrap(function (){
+    (new \App\App())->_run();
+});
+
+error_log($time . " ms");
+```
 
 ---
 
-## Running Tests
-
-```bash
-./vendor/bin/phpunit
-# or
-php phpunit.phar
-```
-
-Test coverage includes: query builder, route matching, security traits (password hashing, HMAC, input sanitization), HTTP parameter unpacking, parsers, cache adapters.
-
----
-
-## Security Summary
+## Security summary
 
 | Layer | Implementation |
 |---|---|
-| Password storage | Argon2ID (`password_hash` with `PASSWORD_ARGON2ID`) |
-| CSRF | Per-session token, timing-safe comparison, anti-replay regeneration |
-| Session integrity | HMAC-SHA256 signed session values, HttpOnly + Secure + SameSite cookies |
-| Rate limiting | IP-based sliding window with configurable threshold |
-| SQL injection | Prepared statements + identifier allowlist validation |
-| SSRF | URL scheme restriction, private IP blocking, DNS rebind protection |
-| Headers | X-Frame-Options DENY, nosniff, strict referrer, restrictive permissions-policy |
-| Input | Automatic sanitization on route parameters via `UserInputValidatorTrait` |
+| Passwords | Argon2ID |
+| SQL injection | Prepared statements for every value |
+| CSRF | Per-session token, constant-time comparison, regenerated after use |
+| Sessions | HMAC-SHA256 signed values, HttpOnly and SameSite=Strict cookies, Secure on HTTPS |
+| JWT | HS256 only, expiration checked |
+| SSRF | HTTP(S) only, private addresses blocked with `HTTP_ALLOW_PRIVATE=0` |
+| Load balancer | Fixed destinations, rewritten `X-Forwarded-*`, ambiguous requests rejected |
+| Headers | CSP, `X-Frame-Options: DENY`, `nosniff`, restrictive permissions policy |
+| Rate limiting | Per-IP, configurable |
 
 ---
 

@@ -53,44 +53,33 @@ class ServiceManager {
     private SessionServiceHub $_session;
 
 
-    public function __construct(){
-        $this->_db = new DatabaseServiceHub();
-        $this->_cache = new CacheServiceHub();
-        $this->_http = new HttpServiceHub();
-        $this->_io = new IoServiceHub();
-        $this->_config = new ConfigServiceHub();
-        $this->_session = new SessionServiceHub();
-    }
-
     /**
      * @return DatabaseServiceHub
      */
-    public function _db() : DatabaseServiceHub {
-        return $this->_db;
-    }
+    public function _db() : DatabaseServiceHub { return $this->_db ??= new DatabaseServiceHub(); }
 
     /**
      * @return CacheServiceHub
      */
-    public function _cache() : CacheServiceHub { return $this->_cache; }
+    public function _cache() : CacheServiceHub { return $this->_cache ??= new CacheServiceHub(); }
 
     /**
      * @return HttpServiceHub
      */
-    public function _http() : HttpServiceHub { return $this->_http; }
+    public function _http() : HttpServiceHub { return $this->_http ??= new HttpServiceHub(); }
 
     /**
      * @return IoServiceHub
      */
-    public function _io() : IoServiceHub { return $this->_io; }
+    public function _io() : IoServiceHub { return $this->_io ??= new IoServiceHub(); }
 
     /**
      * @return ConfigServiceHub
      */
-    public function _config() : ConfigServiceHub { return $this->_config; }
+    public function _config() : ConfigServiceHub { return $this->_config ??= new ConfigServiceHub(); }
 
     /**
      * @return SessionServiceHub
      */
-    public function _session() : SessionServiceHub { return $this->_session; }
+    public function _session() : SessionServiceHub { return $this->_session ??= new SessionServiceHub(); }
 }

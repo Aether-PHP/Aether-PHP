@@ -1,9 +1,11 @@
 ================================================================================
 AETHER-PHP FRAMEWORK — COMPLETE INTERNAL REFERENCE
 ================================================================================
-Version: 4.0
+Version: 4.2+ (Kernel / LoadBalancer architecture)
 PHP: 8.3+ (strict_types=1 everywhere)
 Dependencies: 0 (no Composer, no vendor)
+Required extension: APCu (.env loading always goes through it)
+Optional extensions: PDO (database), cURL (HTTP client, load balancer), Redis
 Footprint: < 1 MB
 License: Source-Available (use OK, redistribution forbidden)
 Author: dawnl3ss (Alexandre VOISIN)
@@ -12,31 +14,73 @@ Repository: https://github.com/Aether-PHP/Aether-PHP
 
 
 ================================================================================
-1. REQUEST LIFECYCLE
+TABLE OF CONTENTS
 ================================================================================
 
-HTTP Request
-  -> public/index.php
-    -> require ../autoload.php (custom PSR-4 spl_autoload_register)
-    -> new \App\App()
-    -> $app->_run()
-      -> App::_run() calls parent::_run() (Aether::_run())
-        -> Aether::__init()
-          1. Error reporting (DEV mode = E_ALL + display_errors)
-          2. include_once CoreHelperFunctions.php (Aether(), _debug(), _root())
-          3. ProjectConfig::_load() — merges .env into $_ENV (APCu-cached 10min)
-          4. SessionHandler::_load() — starts session with secure cookies
-        -> Pipeline::_run(self::$_middlewares, fn() => ControllerGateway::_link())
-      -> App sets self::$_middlewares (middleware class list)
-      -> App calls ModuleFactory::_load([])
+   1. Lifecycles                     16. Database layer
+   2. Directory structure            17. Cache system
+   3. Autoloader                     18. Configuration system
+   4. Kernel                         19. File I/O system
+   5. Aether (application role)      20. View system
+   6. LoadBalancer (balancer role)   21. Module system
+   7. Balancer components            22. Event & task (placeholders)
+   8. User entry classes             23. Exception system
+   9. Service manager & hubs         24. Testing & benchmarks
+  10. Router system                  25. Installer
+  11. Middleware system              26. Web server configuration
+  12. HTTP layer                     27. Design patterns
+  13. Authentication system          28. Naming conventions
+  14. Session system                 29. Namespace map
+  15. Security components            30. Known limitations
 
-      Pipeline final handler: ControllerGateway::_link()
-        -> Checks ENABLE_ROUTE_CACHING config flag
-        -> If enabled + APCu hit: loads cached route table
-        -> If miss: scans controllers via ReflectionClass, extracts PHPDoc annotations
-        -> Builds Route objects, optionally caches compiled table in APCu (TTL 3600s)
-        -> Router::_run() matches REQUEST_URI against routes
-        -> Executes matched controller method with sanitized params
+
+================================================================================
+1. LIFECYCLES
+================================================================================
+
+An instance plays ONE role, chosen by the class instantiated in public/index.php:
+
+  new \App\App()        -> application    (App extends Aether extends Kernel)
+  new \App\Balancer()   -> load balancer  (Balancer extends LoadBalancer extends Kernel)
+
+--- 1.1 Application ---
+
+HTTP request
+  -> public/index.php
+    -> require ../autoload.php
+    -> (new \App\App())->_run()
+      1. Sets self::$_middlewares
+      2. ModuleFactory::_load([...])
+      3. Aether::_runCore(KernelStateEnum)
+         a. Kernel::__init(MODE_APP, state)
+            - stores mode and state
+            - STATE_DEV_ENV -> E_ALL + display_errors
+            - include_once CoreHelperFunctions.php (Aether(), _debug(), _root())
+            - ProjectConfig::_load() -> merges .env into $_ENV (APCu, 10 min)
+         b. SessionHandler::_load() -> starts the session
+         c. Pipeline::_run(self::$_middlewares, ControllerGateway::_link())
+            - builds (or loads from APCu) the route table
+            - Router::_run() -> route middlewares -> controller method
+
+  Note: modules are loaded BEFORE __init(). In App mode, a module's _onLoad()
+  runs before the helpers and the .env are available (see section 30).
+
+--- 1.2 Load balancer ---
+
+HTTP request
+  -> public/index.php
+    -> require ../autoload.php
+    -> (new \App\Balancer())->_run()
+      1. $this->_strategy(RoundRobinStrategy::class)
+      2. $this->_backends([...])  -> BackendPool
+      3. LoadBalancer::_runCore(KernelStateEnum)
+         a. Kernel::__init(MODE_LOADBALANCER, state)
+         b. new Strategy(pool)->_balance()   -> Backend
+         c. Strategy->_forward(Backend)      -> ProxyForwarder->_send()
+         d. true  -> response already streamed, nothing else is printed
+            false -> HTML error page with the code set by the forwarder
+
+  No session, no middleware, no router in this role.
 
 
 ================================================================================
@@ -45,1338 +89,1059 @@ HTTP Request
 
 /
 |-- public/
-|   |-- index.php               Entry point — requires autoload, runs App
-|   |-- .htaccess               Apache rewrite, blocks .env/.sql/.php (except index)
+|   |-- index.php               Entry point — requires autoload, picks the role
+|   |-- .htaccess               Apache rewrite + sensitive files protection
 |   +-- views/                  PHP template files
-|       +-- home.php            Default view
 |
-|-- app/
-|   +-- App/
-|       |-- App.php             Extends Aether — middleware + module registration
-|       +-- Controller/
-|           |-- AppController.php    View controllers (extends Controller)
-|           +-- Api/
-|               +-- ApiController.php    API controllers ([@base] => /api/v1)
+|-- app/App/
+|   |-- App.php                 Application role — middlewares + modules
+|   |-- Balancer.php            Load balancer role — strategy + backends
+|   +-- Controller/
+|       |-- AppController.php   View controllers
+|       +-- Api/
+|           +-- ApiController.php   API controllers (#[Base('/api/v1')])
 |
-|-- src/
-|   +-- Aether/                 FRAMEWORK CORE (detailed below)
+|-- src/Aether/                 FRAMEWORK CORE
+|   |-- Kernel.php              Shared boot (abstract)
+|   |-- KernelModeEnum.php      Role of the instance
+|   |-- KernelStateEnum.php     Environment state
+|   |-- Aether.php              Application role
+|   |-- LoadBalancer.php        Load balancer role
+|   |-- Balancer/
+|   |   |-- Backend.php
+|   |   |-- BackendPool.php
+|   |   |-- ProxyForwarder.php
+|   |   +-- Strategy/
+|   |       |-- BalancingStrategyInterface.php
+|   |       |-- AbstractBalancingStrategy.php
+|   |       |-- RoundRobinStrategy.php
+|   |       |-- WeightedStrategy.php          (stub)
+|   |       +-- LeastConnectionsStrategy.php  (stub)
+|   |-- Cache/  Config/  Database/  Event/  Exception/  Http/  IO/
+|   +-- Middleware/  Modules/  Security/  Service/  Task/  Utils/  View/
 |
-|-- modules/                    EXTERNAL MODULES (separate from core)
-|   |-- AetherCLI/
-|   |   +-- src/                CLI module source
-|   |-- Analytics/
-|   |   +-- src/                Analytics module (placeholder)
-|   +-- I18n/
-|       +-- src/                Internationalization module
+|-- modules/                    MODULES (separate from core)
+|   |-- AetherCLI/  Analytics/  I18n/
+|   +-- Datastructures/         (stub)
 |
 |-- storage/
-|   |-- sessions/               Session files (HMAC-signed)
+|   |-- sessions/               Session files
 |   +-- cache/                  File cache (SHA256-keyed .cache.json)
 |
 |-- bin/
-|   |-- aether                  CLI entry point (loads AetherCLI module)
-|   |-- databases/              Database schema files (db_schem.json)
-|   +-- scripts/                Custom user scripts (ScriptExample.php)
+|   |-- aether                  CLI entry point (run it from bin/)
+|   |-- databases/              JSON database schemas
+|   +-- scripts/                User scripts (ScriptExample.php)
 |
-|-- tests/
-|   |-- bootstrap.php
-|   +-- Unit/                   PHPUnit test suite
-|
-|-- benchmarks/
-|   |-- BootTimeBench.php       Framework boot-time measurement
-|   +-- __boot_time_template.php
-|
-|-- autoload.php                Custom PSR-4 autoloader
-|-- .env                        Active config (gitignored)
-|-- phpunit.xml                 PHPUnit config
-+-- LICENSE                     Source-Available license
+|-- tests/                      PHPUnit suite (bootstrap.php, Unit/)
+|-- benchmarks/                 BootTimeBench.php, __boot_time_template.php
+|-- autoload.php                Custom autoloader
+|-- install.sh                  Interactive installer
+|-- .env / .env.example         Configuration (.env is gitignored)
+|-- phpunit.xml
++-- LICENSE
 
 
 ================================================================================
 3. AUTOLOADER (autoload.php)
 ================================================================================
 
-Custom spl_autoload_register with 4 namespace prefixes:
+Custom spl_autoload_register, no Composer:
 
-  Aether\Modules\{ModuleName}\...  -> ../modules/{ModuleName}/src/...
-  Aether\...                       -> ../src/Aether/...
-  App\...                          -> ../app/App/...
-  benchmarks\...                   -> ../{class}.php
-  bin\...                          -> ../{class}.php
+  Aether\Modules\{Name}\...  -> ../modules/{Name}/src/...  (falls back to src/)
+  Aether\...                 -> ../src/Aether/...
+  App\...                    -> ../app/App/...
+  benchmarks\...             -> ../benchmarks/...
+  bin\...                    -> ../bin/...
 
-No Composer. Paths are relative to public/ (since index.php lives there).
-Module autoloading uses regex: /^Aether\\Modules\\([^\\]+)\\(.+)$/
+Paths are relative to the working directory: public/ for the web, bin/ for the CLI.
+Loading is lazy: a class that is never used is never read.
 
 
 ================================================================================
-4. CORE BOOTSTRAP (src/Aether/Aether.php)
+4. KERNEL (src/Aether/Kernel.php)
 ================================================================================
 
 Namespace: Aether
-Class: Aether
+Class: Kernel (abstract)
+
+Everything both roles need, and nothing else.
 
 Properties:
-  - public static string $_globalAppState = "DEV"    ("DEV" or "PROD")
-  - private static ServiceManager $_services         Lazy singleton
-  - public static array $_middlewares = []           Populated by App::_run()
+  - public static KernelModeEnum $_mode
+  - public static KernelStateEnum $_state
+  - private static ServiceManager $_services   Lazy singleton
 
 Methods:
-  - protected __init() : void
-    1. DEV -> error_reporting(E_ALL), display_errors=1
-    2. include_once CoreHelperFunctions.php
-    3. ProjectConfig::_load()
-    4. SessionHandler::_load()
+  - protected __init(KernelModeEnum $_mode, KernelStateEnum $_state) : void
+    1. Stores mode and state
+    2. STATE_DEV_ENV -> error_reporting(E_ALL), display_errors=1
+    3. include_once CoreHelperFunctions.php
+    4. ProjectConfig::_load()
+  - public static _getServices() : ServiceManager   (??= operator)
 
-  - public _run() : void
-    1. $this->__init()
-    2. Pipeline::_run(self::$_middlewares, fn() => ControllerGateway::_link())
+--- 4.1 KernelModeEnum : int ---
 
-  - public static _getServices() : ServiceManager
-    Lazy instantiation with ??= operator
+  MODE_APP = 0            Set by Aether::_runCore()
+  MODE_LOADBALANCER = 1   Set by LoadBalancer::_runCore()
+  MODE_APIONLY = 2        TODO
+  REVERSE_PROXY = 3       TODO
+
+--- 4.2 KernelStateEnum : int ---
+
+  STATE_DEV_ENV = 0         Displays every PHP error. Never use in production.
+  SATET_PROD_ENV = 1        Production (name is misspelled in the code)
+  STATE_MIGRATING_ENV = 2   Reserved, no specific behavior
+
+  Only STATE_DEV_ENV changes the behavior. Other states keep php.ini settings.
+
+--- 4.3 Global helpers (src/Aether/Utils/CoreHelperFunctions.php) ---
+
+  Aether() : ServiceManager          Returns Aether\Aether::_getServices()
+  _debug(mixed ...$_vars) : void     var_dump inside <pre> (never in the LB role)
+  _root(string $_path = "") : string Returns "../" . $_path
 
 
 ================================================================================
-5. APPLICATION LAYER (app/App/App.php)
+5. AETHER — APPLICATION ROLE (src/Aether/Aether.php)
 ================================================================================
 
-Namespace: App
-Class: App extends Aether\Aether
+Namespace: Aether
+Class: Aether (extends Kernel)
+
+Properties:
+  - public static array $_middlewares = []   Global middlewares, set by App::_run()
 
 Methods:
-  - public _run() : void
-    1. Calls parent::_run() (core init + pipeline dispatch)
-    2. Sets self::$_middlewares:
-       - MaintenanceMiddleware
-       - RatelimitMiddleware
-       - HttpFilteringMiddleware
-       - CsrfMiddleware
-       - SecurityHeadersMiddleware
-       - CspMiddleware
-    3. Calls ModuleFactory::_load([]) — no modules loaded by default
+  - protected _runCore(KernelStateEnum $_state) : void
+    1. $this->__init(KernelModeEnum::MODE_APP, $_state)
+    2. SessionHandler::_load()
+    3. Pipeline::_run(self::$_middlewares, fn -> ControllerGateway::_link())
 
 
 ================================================================================
-6. SERVICE MANAGER (src/Aether/Service/ServiceManager.php)
+6. LOADBALANCER — BALANCER ROLE (src/Aether/LoadBalancer.php)
 ================================================================================
 
-Namespace: Aether\Service
-Class: ServiceManager
+Namespace: Aether
+Class: LoadBalancer (extends Kernel)
 
-Central access point for all framework services. Accessed globally via Aether().
+HTTP (layer 7) load balancer.
 
-All hubs instantiated eagerly in constructor:
-  - _db()       -> DatabaseServiceHub
-  - _cache()    -> CacheServiceHub
-  - _http()     -> HttpServiceHub
-  - _io()       -> IoServiceHub
-  - _config()   -> ConfigServiceHub
-  - _session()  -> SessionServiceHub
-
-
-================================================================================
-7. GLOBAL HELPER FUNCTIONS (src/Aether/Utils/CoreHelperFunctions.php)
-================================================================================
-
-  Aether() : ServiceManager
-    -> Returns Aether::_getServices() (the singleton service manager)
-
-  _debug(mixed ...$vars) : void
-    -> var_dump each var inside <pre> tags
-
-  _root(string $path = "") : string
-    -> Returns "../" . $path (relative to public/)
-
-
-================================================================================
-8. SERVICE HUBS
-================================================================================
-
---- 8.1 HttpServiceHub (src/Aether/Service/Hub/HttpServiceHub.php) ---
-
-Namespace: Aether\Service\Hub
-Class: HttpServiceHub (final)
+Properties:
+  - public static BackendPool $_pool
+  - private static string $_strategy    Strategy class name
 
 Methods:
-  _context() : HttpContext                 — Current request context
-  _request(HttpMethodEnum, string) : HttpRequest — Outbound HTTP request
-  _response() : ResponseFactory            — Response builder
-  _method(HttpMethodEnum) : HttpMethod     — Method object factory
-  _parameters(HttpParameterTypeEnum) : HttpParameterUnpacker — Input parsing
-  _file(string $key, array $exts, array $mimes, int $maxSize = -1) : HttpFile — File upload handler
+  - public _strategy(string $_strategy) : void
+  - public _backends(array $_backends) : void
+    -> Both use ??= : only the first call counts
+  - protected _runCore(KernelStateEnum $_state) : void
+    1. __init(MODE_LOADBALANCER, $_state)
+    2. Instantiates the strategy with the pool
+       (returns silently if it is not a BalancingStrategyInterface)
+    3. _balance() then _forward()
+    4. On failure: _html("<h1>{code}</h1>", code)->_send()
 
-
---- 8.2 SessionServiceHub (src/Aether/Service/Hub/SessionServiceHub.php) ---
-
-Namespace: Aether\Service\Hub
-Class: SessionServiceHub (final)
-
-Methods:
-  _get() : Session             — Returns current Session (via SessionHandler::_getSession())
-  _auth() : AuthHandler        — Returns new AuthHandler instance
-
-
---- 8.3 DatabaseServiceHub (src/Aether/Service/Hub/DatabaseServiceHub.php) ---
-
-Namespace: Aether\Service\Hub
-Class: DatabaseServiceHub (final)
-
-Properties: public array $_databases = []  (connection cache)
-
-Methods:
-  _mysql(string $dbname) : DatabaseWrapper
-  _sqlite(string $dbname) : DatabaseWrapper
-  private _createConn(string $dbname, DatabaseDriverEnum $driver) : DatabaseWrapper
-    -> Caches by "{driver}_{dbname}"
-
-
---- 8.4 CacheServiceHub (src/Aether/Service/Hub/CacheServiceHub.php) ---
-
-Namespace: Aether\Service\Hub
-Class: CacheServiceHub (final)
-
-Properties: private ?Redis $_redis = null
-
-Methods:
-  _apcu() : Apcu        -> via CacheFactory::_get(CacheAdapterEnum::APCU)
-  _files() : Files       -> via CacheFactory::_get(CacheAdapterEnum::FILES)
-  _redis() : Redis       -> lazy-initialized, cached in $_redis
-
-
---- 8.5 ConfigServiceHub (src/Aether/Service/Hub/ConfigServiceHub.php) ---
-
-Namespace: Aether\Service\Hub
-Class: ConfigServiceHub (final)
-
-Methods:
-  _get(string $key) : mixed -> delegates to ProjectConfig::_get($key)
-
-
---- 8.6 IoServiceHub (src/Aether/Service/Hub/IoServiceHub.php) ---
-
-Namespace: Aether\Service\Hub
-Class: IoServiceHub (final)
-
-Methods:
-  _file(string $path, IOTypeEnum $type) : IOFile     -> IOFile::_open()
-  _stream(string $path, IOTypeEnum $type) : IOStream -> IOStream::_open()
-  _folder(string $path) : IOFolder                   -> IOFolder::_path()
+RULE: nothing may be printed after a successful forward. Extra bytes land after
+Content-Length, and the client reads them as the start of the next response on the
+same keep-alive connection (missing scripts, empty MIME types, half-loaded pages).
+Use error_log() to debug.
 
 
 ================================================================================
-9. ROUTER SYSTEM
+7. BALANCER COMPONENTS (src/Aether/Balancer/)
 ================================================================================
 
---- 9.1 ControllerGateway (src/Aether/Http/Router/Controller/ControllerGateway.php) ---
+--- 7.1 Backend (final) ---
 
-Namespace: Aether\Http\Router\Controller
-Class: ControllerGateway (final)
+Constructor: (string $_name, string $_address, int $_port, float $_weight = 0.0)
+  -> Reads its connection count from APCu (key: backend name)
+
+Methods:
+  _getName(), _getAddress(), _getPort(), _getConnections(), _getWeight()
+  _incrementConnections() : void   Local only until _saveCache()
+  _saveCache() : void              Stores name, address, port, connections, weight
+
+Connection counting is not wired to the forwarder yet.
+
+
+--- 7.2 BackendPool (final) ---
+
+Constructor: array of ["name" => string, "address" => string, "port" => int]
+  -> Entries missing one of these keys are ignored
+  -> A "weight" key is ignored for now
+  -> Indexed by name: names must be unique
+
+Methods:
+  _get(string $_name) : Backend|false
+  getPool() : array                    [name => Backend] (no underscore prefix)
+  _map(callable $_func) : void
+
+
+--- 7.3 Strategies (Strategy/) ---
+
+BalancingStrategyInterface:
+  _getName() : string, _getPool() : BackendPool,
+  _balance() : Backend, _forward(Backend) : bool
+
+AbstractBalancingStrategy (implements BalancingStrategyInterface):
+  - _getName() -> static::class
+  - _forward() -> (new ProxyForwarder($_backend))->_send()
+  - abstract _balance() : Backend      <- the only method to write
+
+RoundRobinStrategy:
+  - APCu key "lb://roundrobin": index of the next backend
+  - Modulo on the pool size: stays valid when backends are removed
+  - Throws RuntimeException on an empty pool
+  - Read then write is not atomic: two simultaneous requests may pick the same
+    backend. Harmless here, only slightly uneven.
+
+WeightedStrategy, LeastConnectionsStrategy:
+  - Stubs returning an empty Backend. Do not use.
+
+Custom strategy:
+
+  class RandomStrategy extends AbstractBalancingStrategy {
+      public function _balance() : Backend {
+          $backends = $this->_getPool()->getPool();
+          return $backends[array_rand($backends)];
+      }
+  }
+
+
+--- 7.4 ProxyForwarder ---
+
+Relays the current request to one backend with cURL, and streams the response.
+Does not use HttpRequest, which has no header/body support and blocks private IPs.
 
 Constants:
-  CACHE_KEY = "aether::routes::compiled//"
-  CACHE_TTL = 3600
+  CONNECT_TIMEOUT = 2 s, TIMEOUT = 25 s (whole request, downloads included)
+  HOP_HEADERS, REQUEST_HEADERS, RESPONSE_HEADERS: headers never relayed
 
-Flow:
-  1. Check ENABLE_ROUTE_CACHING env flag
-  2. If enabled + APCu hit: load cached routes JSON
-  3. On miss: scan controllers:
-     - glob("app/App/Controller/*.php") with namespace "App\Controller\"
-     - glob("app/App/Controller/Api/*.php") with namespace "App\Controller\Api\"
-  4. For each file: ReflectionClass -> get @base from class doc
-  5. For each public method: extract @method, @route, @middlewares
-  6. Register route: router->_addRoute(METHOD, base + route, "Class@method", middlewares)
-  7. If caching enabled: serialize route table as JSON in APCu
-  8. Call router->_run()
+_send() : bool
+  true  -> a response has been sent (even if it was interrupted midway)
+  false -> nothing sent, http_response_code() holds the error
+           -> the caller may still try another backend
 
-Annotation format (in PHPDoc):
-  [@base] => /api/v1                     (optional, on class)
-  [@method] => GET                       (required, on method)
-  [@route] => /users/{id}                (required, on method)
-  [@middlewares] => AuthMiddleware        (optional, comma-separated)
+Error codes:
+  400  Invalid URI or Host, ambiguous body length, broken upload
+  405  Method missing from HttpMethodEnum
+  413  Body bigger than post_max_size, or file bigger than upload_max_filesize
+  500  Output already sent before forwarding
+  502  Backend unreachable or invalid response
+  504  Timeout
 
-Regex for extraction: /\[@{annotation}\]\s*=>?\s*(\S+)/
+Request side:
+  - Destination always comes from the Backend. The URI must start with "/",
+    so "@evil.com/" cannot replace the host.
+  - HTTP only, no redirect followed, environment proxies ignored
+  - Hop-by-hop headers removed, including those listed in Connection
+  - Header names containing "_" are dropped: X_Forwarded_For and X-Forwarded-For
+    become the same key in the backend's $_SERVER
+  - Host is relayed as is
+  - Rewritten from the real connection: X-Real-IP, X-Forwarded-For,
+    X-Forwarded-Host, X-Forwarded-Proto
+  - Body: raw php://input. For a multipart POST, PHP has already consumed it, so it
+    is rebuilt from $_POST and $_FILES. Set enable_post_data_reading=Off in php.ini
+    (not possible with ini_set) to relay it untouched.
+
+Response side:
+  - Status, headers and duplicates (several Set-Cookie) are kept
+  - Server and X-Powered-By are removed
+  - PHP output buffers are cleared, PHP no longer alters Content-Type
+  - Body streamed chunk by chunk, compressed bodies relayed as is
+
+Errors are logged with error_log(): "[ProxyForwarder] - ERROR - {backend} - ..."
 
 
---- 9.2 Router (src/Aether/Http/Router/Router.php) ---
+--- 7.5 Deployment notes ---
 
-Namespace: Aether\Http\Router
-Class: Router (final)
+  - public/ must not contain assets on the balancer: .htaccess serves existing
+    files directly instead of forwarding them.
+  - A backend must never point to the balancer itself (infinite loop).
+  - Backends should accept connections from the balancer only.
+  - Backends see the balancer's IP in REMOTE_ADDR.
+  - Sessions are local files: share the folder between backends.
+  - One PHP worker is held on the balancer for the whole backend response: size its
+    workers for the total concurrency of the backends.
+
+
+================================================================================
+8. USER ENTRY CLASSES (app/App/)
+================================================================================
+
+--- 8.1 App (extends Aether\Aether) ---
+
+  public function _run() : void {
+      self::$_middlewares = [
+          MaintenanceMiddleware::class,
+          RatelimitMiddleware::class,
+          HttpFilteringMiddleware::class,
+          CsrfMiddleware::class,
+          SecurityHeadersMiddleware::class,
+          CspMiddleware::class
+      ];
+
+      ModuleFactory::_load([  ]);
+
+      $this->_runCore(KernelStateEnum::STATE_DEV_ENV);
+  }
+
+
+--- 8.2 Balancer (extends Aether\LoadBalancer) ---
+
+  public function _run() : void {
+      $this->_strategy(RoundRobinStrategy::class);
+      $this->_backends([
+          ["name" => "AE-SRV-01", "address" => "10.0.0.2", "port" => 80],
+          ["name" => "AE-SRV-02", "address" => "10.0.0.3", "port" => 80],
+      ]);
+
+      $this->_runCore(KernelStateEnum::STATE_DEV_ENV);
+  }
+
+
+================================================================================
+9. SERVICE MANAGER & HUBS (src/Aether/Service/)
+================================================================================
+
+ServiceManager: central access point, reached with Aether().
+Each hub is created on first use (??=), then reused.
+
+  _db()       -> DatabaseServiceHub
+  _cache()    -> CacheServiceHub
+  _http()     -> HttpServiceHub
+  _io()       -> IoServiceHub
+  _config()   -> ConfigServiceHub
+  _session()  -> SessionServiceHub
+
+--- Hubs (Service/Hub/, all final) ---
+
+HttpServiceHub:
+  _context() : HttpContext
+  _request(HttpMethodEnum $_method, string $_destination) : HttpRequest
+  _response() : ResponseFactory
+  _method(HttpMethodEnum) : HttpMethod
+  _parameters(HttpParameterTypeEnum) : HttpParameterUnpacker
+  _file(string $_key, array $_exts, array $_mimes, int $_maxSize = -1) : HttpFile
+
+SessionServiceHub:
+  _get() : Session
+  _auth() : AuthHandler
+
+DatabaseServiceHub:
+  _mysql(string $_dbname) : DatabaseWrapper
+  _sqlite(string $_dbname) : DatabaseWrapper
+  -> One connection per "{driver}_{dbname}", kept in $_databases
+
+CacheServiceHub:
+  _apcu() : Apcu
+  _files() : Files
+  _redis() : Redis      One connection, created on first use
+
+ConfigServiceHub:
+  _get(string $_key) : mixed
+
+IoServiceHub:
+  _file(string $_path, IOTypeEnum $_type) : IOFile
+  _stream(string $_path, IOTypeEnum $_type) : IOStream
+  _folder(string $_path) : IOFolder
+
+
+================================================================================
+10. ROUTER SYSTEM (src/Aether/Http/Router/)
+================================================================================
+
+--- 10.1 Declaring routes ---
+
+Routes are native PHP attributes (PHPDoc annotations are no longer read):
+
+  #[Base( '/api/v1/users' )]
+  class UserController extends Controller {
+
+      #[Route( 'GET', '/{id}' )]
+      public function show($id){ ... }
+
+      #[Route( 'POST', '/', [ AuthMiddleware::class ] )]
+      public function create(){ ... }
+  }
+
+  Base arguments:  (route prefix)
+  Route arguments: (method, route, middlewares = [])   positional only
+
+  - Only the FIRST attribute of a class or method is read
+  - Middlewares are full class names
+
+
+--- 10.2 ControllerGateway (Controller/ControllerGateway.php, final) ---
+
+Constants: CACHE_KEY = "aether::routes::compiled//", CACHE_TTL = 3600
+
+_link() : void
+  1. ENABLE_ROUTE_CACHING truthy and APCu hit -> loads the compiled routes (JSON)
+  2. Otherwise scans app/App/Controller/*.php and app/App/Controller/Api/*.php
+     (not recursive), reads the attributes with ReflectionClass, registers
+     "Class@method" callables, then caches the table if enabled
+  3. Router->_run()
+
+Attributes are read through getArguments(): Base and Route are not instantiated
+at this step. Route is also the runtime object stored in the router.
+
+
+--- 10.3 Router (final) ---
+
 Traits: UserInputValidatorTrait
+Methods supported: GET, POST, DELETE, PUT, QUERY
 
-Properties:
-  - $_routes = ["GET" => [], "POST" => [], "DELETE" => [], "PUT" => [], "QUERY" => []]
-
-Methods:
-  - _addRoute(string $method, string $route, $callable, $middlewares) : Router
-  - _run() : bool
-    1. Parse REQUEST_URI (path only via parse_url)
-    2. Check exact match (trimmed slashes)
-    3. Check regex match: {param} -> ([^/]+)
-    4. If matched -> _execute(route, params)
-    5. No match -> 404
-  - private _execute(Route $route, ?array $params) : mixed
-    1. Run per-route middlewares via Pipeline::_runForRoute()
-    2. Sanitize params via _sanitizeInput()
-    3. Resolve callable: string "Class@method" -> instantiate + call
+_addRoute(string $method, string $route, $callable, array $middlewares) : Router
+_run() : bool
+  1. URI path only, slashes trimmed
+  2. Exact match, or {param} -> ([^/]+), first registered route wins
+  3. Match -> _execute(): route middlewares, then the controller method with its
+     params passed through htmlspecialchars
+  4. No match -> 404 with an empty body
+     Unknown method (HEAD, PATCH, OPTIONS...) -> returns false, no 404
 
 
---- 9.3 Route (src/Aether/Http/Router/Route/Route.php) ---
+--- 10.4 Route, RouteInterface, Base (Route/) ---
 
-Namespace: Aether\Http\Router\Route
-Class: Route (implements RouteInterface)
-
-Properties: $_method, $_route, $_callable, $_middlewares (all private)
-Constructor + getters: _getMethod(), _getRoute(), _getCallable(), _getMiddlewares()
+Route: _getMethod(), _getRoute(), _getCallable(), _getMiddlewares()
+Base: _getRoute()
 
 
---- 9.4 RouteInterface (src/Aether/Http/Router/Route/RouteInterface.php) ---
+--- 10.5 Controller (Controller/Controller.php) ---
 
-Contract: _getMethod() : string, _getRoute() : string, _getCallable()
-
-
---- 9.5 Controller (src/Aether/Http/Router/Controller/Controller.php) ---
-
-Namespace: Aether\Http\Router\Controller
-Class: Controller (base class for all controllers)
-
-Methods:
-  - protected _render(string $view, array $params = []) : void
-    -> ViewInstance::_make($view, $params)
-  - protected _redirect(string $url) : void
-    -> header("Location: $url", true, 302); exit;
+Base class of every controller:
+  protected _render(string $_view, array $_params = []) : void
+  protected _redirect(string $_url) : void     302 + exit
 
 
 ================================================================================
-10. MIDDLEWARE SYSTEM
+11. MIDDLEWARE SYSTEM (src/Aether/Middleware/)
 ================================================================================
-
---- 10.1 MiddlewareInterface (src/Aether/Middleware/MiddlewareInterface.php) ---
 
 interface MiddlewareInterface {
     public function _handle(callable $_next);
 }
 
+Pipeline::_run(array $_middlewares, callable $_finalHandler) : void
+  -> array_reduce over the reversed list, used for global AND route middlewares.
+     Not calling $_next() stops the chain.
 
---- 10.2 Pipeline (src/Aether/Middleware/Pipeline.php) ---
+--- Built-in middlewares (Middleware/Stack/) ---
 
-Namespace: Aether\Middleware
-Class: Pipeline (final)
-
-Methods:
-  - static _run(array $middlewares, callable $finalHandler) : void
-    Uses array_reduce(array_reverse($middlewares)) to build nested closure chain.
-    Each middleware wraps the next as $_next parameter.
-
-  - static _runForRoute(array $middlewares, callable $finalHandler) : void
-    Resolves short class names to full "Aether\Middleware\Stack\" namespace.
-    Filters out empty strings and non-existent classes. Then calls _run().
-
-
---- 10.3 Built-in Middleware (src/Aether/Middleware/Stack/) ---
+Refusals are sent as JSON if Accept contains application/json, else as HTML.
 
 MaintenanceMiddleware:
-  - If $_ENV["MAINTENANCE"] === "true" -> 503 response (JSON or HTML) + exit
+  - $_ENV["MAINTENANCE"] === "true" -> 503
 
 RatelimitMiddleware:
-  - Uses APCu cache (Aether()->_cache()->_apcu())
-  - Key: "ratelimit://{IP}"
-  - Configurable: RATELIMIT_MAX_LIMIT (default 100), RATELIMIT_SECOND_INTERVAL (default 60)
-  - On exceed: 403 response (JSON or HTML based on Accept header)
-  - TTL: 1 hour per entry
+  - APCu key "ratelimit://{REMOTE_ADDR}", fixed window
+  - RATELIMIT_MAX_LIMIT requests per RATELIMIT_SECOND_INTERVAL seconds -> else 403
+  - A refused request restarts the waiting period
 
 HttpFilteringMiddleware:
-  - Anti-replay protection for non-GET requests
-  - Skips GET requests (EXCLUDE_GET = true)
-  - Key: "filtering://{METHOD}:{IP}:{ROUTE}" in APCu (TTL: 1 second)
-  - Blocks duplicate identical requests within 1 second window
-  - On block: 403 response (JSON or HTML)
+  - Skips GET. Blocks (403) the same METHOD:IP:ROUTE repeated within 1 second
+  - APCu key "filtering://{METHOD}:{IP}:{ROUTE}"
 
 CsrfMiddleware (final):
-  - On GET/HEAD/OPTIONS: exposes token via X-CSRF-Token header
-  - On POST/PUT/DELETE/PATCH: validates csrf_token from body (php://input) or X-CSRF-TOKEN header
-  - Uses CsrfToken::_verify() (timing-safe, anti-replay: regenerates after use)
-  - On failure: 403 response (JSON or HTML)
+  - GET/HEAD/OPTIONS: exposes the token in the X-CSRF-Token response header
+  - Others: expects "csrf_token" in a JSON body -> else 403
 
 SecurityHeadersMiddleware:
   - X-Content-Type-Options: nosniff
   - X-Frame-Options: DENY
   - Referrer-Policy: strict-origin-when-cross-origin
-  - Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
-  - Cross-Origin-Opener-Policy: same-origin
-  - Cross-Origin-Resource-Policy: same-origin
+  - Permissions-Policy: camera, microphone, geolocation, payment disabled
+  - Cross-Origin-Opener-Policy / Cross-Origin-Resource-Policy: same-origin
   - Strict-Transport-Security: max-age=31536000; preload (HTTPS only)
 
 CspMiddleware:
-  - Content-Security-Policy header:
-    default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self';
-    font-src 'self'; connect-src 'self'; frame-src 'none'; object-src 'none';
-    base-uri 'self'; form-action 'self'; frame-ancestors 'none';
-
-JwtMiddleware (final):
-  - Extracts Bearer token from Authorization header or ?token query param
-  - Verifies via JWToken::_verify()
-  - On failure: 401 response (JSON or HTML)
-  - On success: injects decoded payload into $_REQUEST['__jwt_payload']
+  - Same-origin Content-Security-Policy: blocks inline scripts/styles, CDNs, frames
 
 AuthMiddleware:
-  - Checks Aether()->_session()->_auth()->_isLoggedIn()
-  - On failure: 403 response (JSON or HTML)
+  - User not logged in -> 403
+
+JwtMiddleware (final):
+  - Token from "Authorization: Bearer" or ?token= -> 401 if invalid
+  - Payload available in $_REQUEST['__jwt_payload']
 
 
 ================================================================================
-11. HTTP LAYER
+12. HTTP LAYER (src/Aether/Http/)
 ================================================================================
 
---- 11.1 HttpContext (src/Aether/Http/HttpContext.php) ---
+--- 12.1 HttpContext (final) ---
 
-Namespace: Aether\Http
-Class: HttpContext (final)
-
-Properties: $_ipaddr, $_useragent, $_method (HttpMethod), $_route
-Constructor: populates from $_SERVER (REMOTE_ADDR, HTTP_USER_AGENT, REQUEST_METHOD, REQUEST_URI)
-
-Methods:
-  _getIpaddr() : string
-  _getUseragent() : string
-  _getMethod() : HttpMethod
-  _getRoute() : string
+Built from $_SERVER at each _context() call:
+  _getIpaddr(), _getUseragent(), _getMethod() : HttpMethod, _getRoute(),
   _getParameters(HttpParameterTypeEnum) : HttpParameterUnpacker
 
 
---- 11.2 HttpFile (src/Aether/Http/HttpFile.php) ---
-
-Namespace: Aether\Http
-Class: HttpFile (final)
-
-File upload handler with validation.
-
-Properties: $_maxSize (default 2MB), $_allowedExtensions, $_allowedMimeTypes, $_fileData
-Constructor: reads from $_FILES[$key] if UPLOAD_ERR_OK
-
-Methods:
-  _checkExtensions() : bool    — validates file extension via pathinfo
-  _checkMimeTypes() : bool     — validates against allowed MIME types
-  _checkSize() : bool          — checks size <= maxSize
-  _save(string $path, bool $override = false) : bool — saves temp file via IOFile
-  _genRandomName() : string    — bin2hex(openssl_random_pseudo_bytes(16)) = 32-char hex
-
-
---- 11.3 Outbound HTTP Client (src/Aether/Http/Request/HttpRequest.php) ---
-
-Namespace: Aether\Http\Request
-Class: HttpRequest (implements RequestInterface)
-
-cURL-based HTTP client with SSRF protection.
-
-SSRF Hardening:
-  - Only http:// and https:// schemes
-  - Private IPs blocked (127.x, 10.x, 172.16-31.x, 192.168.x)
-  - Reserved IPs blocked
-  - DNS resolution verified (gethostbyname then re-check)
-  - Bypass with HTTP_ALLOW_PRIVATE=1 in .env
-
-_send() -> returns ?HttpResponse (code, body, headers parsed) or null on failure
-
-
---- 11.4 RequestFactory (src/Aether/Http/RequestFactory.php) ---
-
-Namespace: Aether\Http
-Class: RequestFactory
-
-Methods:
-  static _create(HttpMethodEnum $method, string $destination) : HttpRequest
-
-
---- 11.5 Response Factory (src/Aether/Http/ResponseFactory.php) ---
-
-Namespace: Aether\Http
-Class: ResponseFactory
-
-Methods (all return HttpResponse):
-  _html(body, code, url?, method?)
-  _json(body, code, url?, method?)
-  _xml(body, code, url?, method?)
-  _text(body, code, url?, method?)
-  _pdf(body, code, url?, method?)
-  static _create(format, body, statusCode, url?, method?)
-
-
---- 11.6 HttpResponse (src/Aether/Http/Response/HttpResponse.php) ---
-
-Namespace: Aether\Http\Response
-Class: HttpResponse (implements ResponseInterface)
-
-Properties: $_url, $_method, $_body, $_statusCode, $_format
-
-_send() : void
-  1. http_response_code($statusCode)
-  2. header(Content-Type from format)
-  3. If JSON format -> json_encode body
-  4. echo body
-  5. exit
-
-
---- 11.7 Response Formats (src/Aether/Http/Response/Format/) ---
-
-HttpResponseFormat (base class): $_name, $_header, getters
-  - HttpResponseFormatJson:  Content-Type: application/json; charset=UTF-8
-  - HttpResponseFormatHtml:  Content-Type: text/html; charset=UTF-8
-  - HttpResponseFormatXml:   Content-Type: application/xml; charset=UTF-8
-  - HttpResponseFormatText:  Content-Type: text/plain; charset=UTF-8
-  - HttpResponseFormatPdf:   Content-Type: application/pdf
-
-HttpResponseFormatEnum: JSON, HTML, XML, TEXT, PDF
-  _get() -> string value
-  _make() -> instantiates correct format class
-
-
---- 11.8 HTTP Methods (src/Aether/Http/Methods/) ---
-
-HttpMethodEnum: GET, POST, QUERY, PUT, DELETE, PATCH (TODO), OPTIONS (TODO), HEAD (TODO)
-  _get() -> string value
-  _make() -> returns concrete HttpMethod instance
-
-HttpMethod (abstract, implements MethodInterface): $_name
-
-MethodInterface (RFC 9110 semantics):
-  _getName() : string
-  _isSafe() : bool         — safe methods don't alter server state
-  _isCacheable() : bool    — cacheable (GET, HEAD)
-  _allowsBody() : bool     — can accept a body
-  _requiresBody() : bool   — must have a body
-
-Concrete implementations:
-  HttpGet:    safe=true,  cacheable=true,  allowsBody=false, requiresBody=false
-  HttpPost:   safe=false, cacheable=false, allowsBody=true,  requiresBody=true
-  HttpPut:    safe=false, cacheable=false, allowsBody=true,  requiresBody=true
-  HttpDelete: safe=false, cacheable=false, allowsBody=true,  requiresBody=false
-  HttpQuery:  safe=true,  cacheable=true,  allowsBody=true,  requiresBody=true
-
-
---- 11.9 Parameter Unpacker (src/Aether/Http/HttpParameterUnpacker.php) ---
-
-Namespace: Aether\Http
-Class: HttpParameterUnpacker
+--- 12.2 HttpParameterUnpacker ---
 
 HttpParameterTypeEnum:
-  - PHP_INPUT  -> json_decode(file_get_contents('php://input'))
-  - POST_INPUT -> $_POST
-  - GET_INPUT  -> $_GET
+  PHP_INPUT  -> JSON decoded php://input
+  POST_INPUT -> $_POST
+  GET_INPUT  -> $_GET
 
-Methods:
-  _getAttribute(string $attr) : mixed -> returns value or false if not present
-
-
-================================================================================
-12. AUTHENTICATION SYSTEM
-================================================================================
-
---- 12.1 AuthHandler (src/Aether/Http/Auth/AuthHandler.php) ---
-
-Namespace: Aether\Http\Auth
-Class: AuthHandler (final)
-
-Facade for auth state. Accessed via Aether()->_session()->_auth().
-  - _isLoggedIn() : bool -> delegates to UserFactory::_isLoggedIn()
-  - _getUser() : ?UserInstance -> delegates to UserFactory::_fromSession()
+_getAttribute(string $_attr) : mixed    false if missing
 
 
---- 12.2 AuthInstance (src/Aether/Http/Auth/AuthInstance.php) ---
+--- 12.3 HttpFile (final) ---
 
-Namespace: Aether\Http\Auth
-Class: AuthInstance (abstract, implements AuthInterface)
-
-Properties: $_email (string), $_password (string), $_status (string), $_dbconn (DatabaseWrapper)
-Constructor: sets email, password, connects to AUTH_DATABASE_GATEWAY via Aether()->_db()->_mysql()
-
-Methods:
-  protected _getEmail() : string
-  protected _getPassword() : string
-  _getStatus() : string
-  protected _setStatus(string $message, bool $status) : bool
-  abstract _tryAuth() : bool
+Uploaded file, default maximum size 2 MB:
+  _checkExtensions() : bool   Case-sensitive
+  _checkMimeTypes() : bool    MIME type declared by the CLIENT
+  _checkSize() : bool
+  _save(string $_path, bool $_override = false) : bool   Does not run the checks
+  _genRandomName() : string   32 hexadecimal characters
 
 
---- 12.3 Auth Gateways (src/Aether/Http/Auth/Gateway/) ---
+--- 12.4 HttpRequest (outbound client) ---
 
-LoginAuthGateway (extends AuthInstance, implements AuthGatewayEventInterface):
-  - Uses PasswordHashingTrait
-  - _tryAuth(): checks email exists, fetches user row, verifies password hash
-  - _onSuccess(): creates UserInstance, stores in session
-  - _onFailure(): returns "user login failed."
+RequestFactory::_create(HttpMethodEnum, string $_destination) : HttpRequest
 
-RegisterAuthGateway (extends AuthInstance, implements AuthGatewayEventInterface):
-  - Uses PasswordHashingTrait
-  - Additional property: $_username
-  - _tryAuth(): checks email NOT already used
-  - _onSuccess(): INSERTs user (username, email, Argon2ID hash, perms="[]"), stores in session
-  - _onFailure(): returns "provided email is already used."
+_send() : ?HttpResponse
+  - null when blocked, unreachable or empty
+  - GET, POST, PUT, DELETE only, without custom headers or body
+  - 10 s timeout, redirects with HTTP_FOLLOW_REDIRECTS=1
 
-LogoutAuthGateway (extends AuthInstance, implements AuthGatewayEventInterface):
-  - Constructor: empty email/password
-  - _tryAuth(): checks user IS logged in
-  - _onSuccess(): removes user key from session
-  - _onFailure(): returns "failed"
-
-AuthGatewayEventInterface:
-  - _onSuccess(array $data) : string
-  - _onFailure() : string
+SSRF protection:
+  - http and https only
+  - localhost, private and reserved IPs refused, after DNS resolution
+  - Disabled for the whole app with HTTP_ALLOW_PRIVATE=1
 
 
---- 12.4 User System (src/Aether/Http/Auth/User/) ---
+--- 12.5 ResponseFactory and HttpResponse ---
 
-UserInstance (extends PermissionLayer, implements UserInterface):
-  - Traits: UserInputValidatorTrait
-  - Properties: $_uid (int), $_username (string), $_email (string)
-  - Constructor: (int $uid, string $username, string $email, string $perms)
-  - Methods: _getUid(), _getUsername() (sanitized), _getEmail() (sanitized)
-  - Permission: _hasPerm(), _addPerm(), _removePerm(), _getPerms(), _isAdmin()
-  - _update() -> re-stores self in session after perm change
+ResponseFactory: _json, _html, _xml, _text, _pdf (body, code, url?, method?)
+                 static _create(format, body, code, url?, method?)
 
-UserFactory:
-  - SESSION_KEY = 'user'
-  - static _isLoggedIn() : bool -> checks session key exists + can decode
-  - static _fromSession() : ?UserInstance -> decodes session data into UserInstance
-  - static _toSession(mixed $val) : ?array -> serializes to {id, username, email, perms}
+HttpResponse:
+  _getUrl(), _getMethod(), _getBody(), _getFormat(), _getStatus()
+  _send() : void   Status + Content-Type + body (JSON encoded if needed), then EXIT
+
+HttpResponseFormatEnum: JSON, HTML, XML, TEXT, PDF -> _get(), _make()
 
 
---- 12.5 Permission System (src/Aether/Http/Auth/User/Permission/) ---
+--- 12.6 HTTP methods (Methods/) ---
 
-PermissionLayer:
-  - protected array $_perms
-  - _hasPermission(mixed $perm) : bool -> in_array (supports enum->value or string)
-  - _setPermission(mixed $perm, int $uid) : PermissionLayer -> push + UPDATE DB
-  - _deletePermission(mixed $perm, int $uid) : PermissionLayer -> filter + UPDATE DB
-  - _stringify() -> json_encode (for DB)
-  - _serialize(string) -> json_decode (from DB)
+HttpMethodEnum: GET, POST, QUERY, PUT, DELETE, PATCH, OPTIONS, HEAD
+  _make() is not implemented for PATCH, OPTIONS and HEAD (TODO)
 
-PermissionEnum: string
-  - PERM_ADMIN = "PERM.AETHER.ADMIN"
-  - PERM_MOD = "PERM.AETHER.MOD"
+MethodInterface (RFC 9110 semantics):
 
-
---- 12.6 Auth API Controller (src/Aether/Http/Auth/Controller/AuthApiController.php) ---
-
-Namespace: Aether\Http\Auth\Controller
-Class: AuthApiController (extends Controller)
-Traits: UserInputValidatorTrait
-Base path: [@base] => /api/v1/auth
-
-Endpoints:
-  POST /api/v1/auth/login     — expects {email, password} in php://input
-  POST /api/v1/auth/register  — expects {username, email, password}
-  POST /api/v1/auth/logout    — no body required
-
-All return JSON: { status: "success"|"error", message: "..." }
-Parameters accessed via: Aether()->_http()->_context()->_getParameters(HttpParameterTypeEnum::PHP_INPUT)
+               safe   cacheable  allowsBody  requiresBody
+  HttpGet      yes    yes        no          no
+  HttpPost     no     no         yes         yes
+  HttpPut      no     no         yes         yes
+  HttpDelete   no     no         yes         no
+  HttpQuery    yes    yes        yes         yes
 
 
 ================================================================================
-13. SESSION SYSTEM
+13. AUTHENTICATION SYSTEM (src/Aether/Http/Auth/)
 ================================================================================
 
---- 13.1 SessionHandler (src/Aether/Http/Session/SessionHandler.php) ---
+SQL schema: src/Aether/Http/Auth/db_structure.sql
+  users (uid, username, email, password_hash, perms)
+  WARNING: it also inserts an "Admin" account. Remove it before production.
 
-Namespace: Aether\Http\Session
-Class: SessionHandler (final, extends SessionSecurityLayer)
+AuthHandler (final), via Aether()->_session()->_auth():
+  _isLoggedIn() : bool, _getUser() : ?UserInstance
 
-Properties: private static ?Session $_session = null
+AuthInstance (abstract): email, password, status, connection to AUTH_DATABASE_GATEWAY
+  _getStatus() : string, abstract _tryAuth() : bool
 
-_load() : void
-  1. Validates SESSION_FOLDER_PATH in $_ENV
-  2. Auto-detects secure cookie (HTTPS or SESSION_COOKIE_SECURE env)
-  3. session_set_cookie_params: httponly=true, secure, samesite=Strict
-  4. Sets session.save_path, cookie_lifetime, gc_maxlifetime
-  5. session_start()
-  6. Creates Session singleton
+Gateways (Gateway/): _tryAuth() then _onSuccess() or _onFailure()
+  LoginAuthGateway(email, password)
+    -> Verifies the hash, stores the user in session
+  RegisterAuthGateway(username, email, password)
+    -> Refuses an existing email, inserts the user, logs them in
+  LogoutAuthGateway()
+    -> Removes the user from the session
 
-static _getSession() : ?Session
+UserInstance (extends PermissionLayer):
+  _getUid(), _getUsername(), _getEmail()     The last two are HTML-escaped
+  _hasPerm(), _addPerm(), _removePerm(), _getPerms(), _isAdmin()
+  -> Permission changes update the database and the session
 
+UserFactory: SESSION_KEY = 'user', _isLoggedIn(), _fromSession(), _toSession()
 
---- 13.2 Session (src/Aether/Http/Session/Session.php) ---
+PermissionEnum:
+  PERM_ADMIN = "PERM.AETHER.ADMIN"
+  PERM_MOD   = "PERM.AETHER.MOD"
+  -> Custom permissions may be plain strings. Stored as a JSON array.
 
-Namespace: Aether\Http\Session
-Class: Session (extends SessionSecurityLayer)
-
-Methods:
-  _getValue(string $key) : mixed      -> decodes from $_SESSION via HMAC verification
-  _setValue(string $key, mixed $data)  -> encodes with HMAC into $_SESSION
-  _valueExist(string $key) : bool     -> isset check
-  _removeValue(string $key) : void    -> unset
-  _getSessId() : string|false         -> session_id()
-  _regenerateId() : bool              -> session_regenerate_id(true)
-
-
---- 13.3 SessionSecurityLayer (src/Aether/Http/Session/Security/SessionSecurityLayer.php) ---
-
-Namespace: Aether\Http\Session\Security
-Class: SessionSecurityLayer (abstract)
-
-All session values are stored encoded.
-
-Encoding: base64( json_data + ":::" + HMAC-SHA256(json_data, SESSION_HMAC) )
-
-_encodeNode($key, $data) : string
-  1. If array -> json_encode
-  2. Concatenate: data + ":::" + hash_hmac('sha256', data, SESSION_HMAC)
-  3. base64_encode result
-
-_decodeNode($key) : mixed
-  1. base64_decode $_SESSION[$key]
-  2. Split on ":::" -> rawData + hmacSignStr
-  3. Verify HMAC with HmacSignature::_hmacEquals()
-  4. json_decode rawData (returns raw string if not valid JSON)
-  5. Return decoded data (or null on tamper)
+AuthApiController (Controller/): login(), register(), logout(), JSON answers
+  -> Still uses PHPDoc routes and is outside the scanned folders, so its routes are
+     NOT registered. Call the gateways from your own controllers.
 
 
 ================================================================================
-14. SECURITY COMPONENTS
+14. SESSION SYSTEM (src/Aether/Http/Session/)
 ================================================================================
 
---- 14.1 CsrfToken (src/Aether/Security/Token/CsrfToken.php) ---
+SessionHandler (final), application role only:
+  _load() : void
+    1. SESSION_FOLDER_PATH required, else SessionConfigurationException
+    2. Cookie: HttpOnly, SameSite=Strict, Secure if SESSION_COOKIE_SECURE is "1"
+       (any other non-empty value disables it; empty = automatic on HTTPS)
+    3. Lifetime: COOKIE_SESSION_TTL in DAYS
+    4. session_start()
+  _getSession() : ?Session
 
-Namespace: Aether\Security\Token
-Class: CsrfToken (final)
+Session:
+  _getValue(key) : mixed, _setValue(key, data), _valueExist(key), _removeValue(key)
+  _getSessId(), _regenerateId()
 
-Constant: KEY = 'csrf_token'
-
-  _generate() : string -> bin2hex(random_bytes(32)), stores in $_SESSION['csrf_token']
-  _get() : string -> returns existing or generates new
-  _verify(string $submitted) : bool
-    -> hash_equals (timing-safe)
-    -> Anti-replay: regenerates token after successful verification
-  _exposeHeader() -> header('X-CSRF-Token: ...')
-
-
---- 14.2 JWToken (src/Aether/Security/Token/JWToken.php) ---
-
-Namespace: Aether\Security\Token
-Class: JWToken (final)
-
-Full JWT implementation with HS256 (HMAC-SHA256).
-
-Constants: ALGORITHM = 'sha256', TOKEN_TYPE = 'JWT', DEFAULT_TTL = 3600
-
-Methods:
-  static _encode(array $payload, ?int $ttl = null) : string
-    -> Creates JWT with header (alg: HS256, typ: JWT)
-    -> Injects registered claims: iat, exp, nbf
-    -> Signs with JWT_SECRET env var
-    -> Returns header.payload.signature
-
-  static _decode(string $token) : array|false
-    -> Validates 3 segments
-    -> Algorithm pinning: rejects non-HS256 headers
-    -> Timing-safe signature verification
-    -> Temporal claims validation (exp, nbf)
-    -> Returns payload array or false
-
-  static _verify(string $token) : bool
-    -> _decode() !== false
-
-  static _refresh(string $token, ?int $ttl = null) : string|false
-    -> Decodes, strips registered claims, re-encodes with new TTL
-
-  static _getPayload(string $token) : array|false
-    -> Decodes payload WITHOUT signature verification (for inspection)
-
-  static _expiresIn(string $token) : int|false
-    -> Returns seconds remaining before expiration
-
-  Private helpers: _sign(), _base64UrlEncode(), _base64UrlDecode()
-
-
---- 14.3 HmacSignature (src/Aether/Security/Token/HmacSignature.php) ---
-
-Namespace: Aether\Security\Token
-Class: HmacSignature (final)
-
-Constant: HASH_ALGORITHM = "sha256"
-
-  static _hmacEquals(string $signature, string $json) : bool
-    -> hash_equals($signature, hash_hmac('sha256', $json, $_ENV["SESSION_HMAC"]))
-
-
---- 14.4 PasswordHashingTrait (src/Aether/Security/PasswordHashingTrait.php) ---
-
-  _hashPassword(string) : string -> password_hash($password, PASSWORD_ARGON2ID)
-  _checkPassword(string, string) : bool -> password_verify($password, $hash)
-
-
---- 14.5 UserInputValidatorTrait (src/Aether/Security/UserInputValidatorTrait.php) ---
-
-  _sanitizeInput(string $str) : string
-    -> htmlspecialchars($str, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+SessionSecurityLayer (abstract):
+  Format: base64( data + ":::" + HMAC-SHA256(data, SESSION_HMAC) )
+  - Signed, NOT encrypted
+  - null returned if the signature is invalid
+  - Arrays are stored as JSON
 
 
 ================================================================================
-15. DATABASE LAYER
+15. SECURITY COMPONENTS (src/Aether/Security/)
 ================================================================================
 
---- 15.1 DatabaseWrapper (src/Aether/Database/DatabaseWrapper.php) ---
+--- 15.1 CsrfToken (Token/, final) ---
 
-Namespace: Aether\Database
-Class: DatabaseWrapper (extends QueryBuilder)
-
-Constructor: new DatabaseWrapper($database, DatabaseDriverEnum)
-Additional method: _raw(string $query) : mixed -> direct query execution
+  _get(), _generate() (64 hex characters), _exposeHeader()
+  _verify(string) : bool   Constant-time, token regenerated after success
 
 
---- 15.2 QueryBuilder (src/Aether/Database/QueryBuilder.php) ---
+--- 15.2 JWToken (Token/, final) ---
 
-Namespace: Aether\Database
-Class: QueryBuilder (abstract)
+HS256, signed with JWT_SECRET:
+  _encode(array $_payload, ?int $_ttl = null) : string   Adds iat, exp, nbf
+  _decode(string) : array|false     Checks algorithm, signature, exp and nbf
+  _verify(string) : bool
+  _refresh(string, ?int $_ttl) : string|false
+  _getPayload(string) : array|false     WITHOUT signature check: never trust it
+  _expiresIn(string) : int|false        Seconds, also without signature check
 
-Fluent interface. Type determined by first operation called.
 
-Properties: $_type, $_database, $_table, $_rows, $_wheres, $_inserts, $_sets,
-            $_joins, $_countCol, $_orderBy, $_orderByOrd, $_limit, $_driver
+--- 15.3 Others ---
 
-Operations:
-  _table(string) : self                  — Set target table
-  _select(string|array ...$rows) : self  — SELECT (sets type="select")
-  _insert(string $key, mixed $val) : self — INSERT key-value pair
-  _set(string $key, mixed $val) : self   — UPDATE SET field
-  _update() : self                       — Switch to UPDATE mode
-  _delete() : self                       — DELETE mode
-  _exist() : self                        — EXISTS check (returns bool)
-  _count(string $col = "*") : self       — COUNT (returns int)
-  _drop() : self                         — DROP TABLE
-  _where(string $key, mixed $val) : self — WHERE clause (AND-combined)
-  _join(string $table, string $on) : self — INNER JOIN
-  _orderBy(string $field, string $order = "ASC") : self — ORDER BY
-  _limit(int $limit) : self              — LIMIT clause
-  _send() : mixed                        — Execute query, reset state
+  HmacSignature::_hmacEquals(signature, data) : bool     With SESSION_HMAC
+  PasswordHashingTrait: _hashPassword() (Argon2ID), _checkPassword()
+  UserInputValidatorTrait: _sanitizeInput()
+    -> htmlspecialchars(ENT_QUOTES | ENT_SUBSTITUTE, UTF-8)
+
+
+================================================================================
+16. DATABASE LAYER (src/Aether/Database/)
+================================================================================
+
+--- 16.1 QueryBuilder (abstract) and DatabaseWrapper ---
+
+The first operation sets the query type; calls that do not fit it are ignored.
+
+  _table(string)                       Target table
+  _select(string|array ...)            SELECT
+  _insert(string, mixed)               INSERT, one call per column
+  _set(string, mixed), _update()       UPDATE
+  _delete()                            DELETE
+  _exist()                             Returns bool
+  _count(string = "*")                 Returns int
+  _drop()                              DROP TABLE
+  _where(string, mixed)                Equality only, combined with AND
+  _join(string, string)                INNER JOIN, SELECT only
+  _orderBy(string, "ASC"|"DESC")       SELECT only
+  _limit(int)                          SELECT only
+  _send() : mixed                      Runs the query, resets the builder
+
+  DatabaseWrapper adds _raw(string $query): direct execution, no parameters.
 
 Security:
-  - _isSafeIdentifier(): regex /^[a-zA-Z0-9_\.]+(\\s+[a-zA-Z0-9_]+)?$/
-  - _isSafeJoinClause(): regex /^[a-zA-Z0-9_\.\s=]+$/
-  - _placeholder(): sanitizes keys for PDO named placeholders
-  - All values bound via PDO prepared statements with typed binding
-  - Resets all state after each _send() call
+  - Every value is bound through a prepared statement
+  - Table, WHERE, SET, JOIN and ORDER BY identifiers are checked by regex
+  - _select() and _insert() column names are NOT checked: never use user input
+  - An invalid WHERE column is skipped, not rejected: an UPDATE or DELETE could
+    then affect every row
 
 
---- 15.3 Database Drivers ---
+--- 16.2 Drivers (Drivers/) ---
 
-DatabaseConnectable (interface):
-  - _connect() : DatabaseDriver
-  - _query(string $query, array $params) : mixed
-  - _dump() : array
+DatabaseConnectable (interface) -> DatabaseDriver (abstract) -> List/
+  DatabaseMySQLDriver    Persistent connection, DATABASE_* variables
+  DatabaseSQLiteDriver   File path or ":memory:", creates missing folders
+  Both throw DatabaseConnectionException. _dump() is a stub.
 
-DatabaseDriver (abstract, implements DatabaseConnectable):
-  - Properties: $_database, $_driver (enum)
-  - Gets credentials from ProjectConfig (DATABASE_USERNAME, DATABASE_PASSWORD, DATABASE_ADDRESS)
-  - _database(string) : self — set active database
-  - Abstract: _connect(), _query(), _escape(), _dump()
-
-DatabaseMySQLDriver (final):
-  - PDO with mysql: DSN
-  - Persistent connections (PDO::ATTR_PERSISTENT = true)
-  - ERRMODE_EXCEPTION
-  - Auto-connects when _database() is called
-  - Typed parameter binding (int, bool, null, str)
-  - _escape() -> backtick quoting
-
-DatabaseSQLiteDriver (final):
-  - PDO with sqlite: DSN
-  - Supports :memory: databases
-  - Creates directory if not exists (via IoServiceHub)
-  - ERRMODE_EXCEPTION, FETCH_ASSOC, no emulated prepares
-  - _escape() -> double-quote quoting
-
-DatabaseDriverEnum:
-  - MYSQL = 'mysql'
-  - SQLITE = 'sqlite'
-  - _get() -> instantiates correct driver class
+DatabaseDriverEnum: MYSQL, SQLITE
 
 
---- 15.4 Models ---
+--- 16.3 Models (Models/) ---
 
-DatabaseModel (abstract, extends StdClass):
-  - Receives a QueryBuilder, executes _send(), maps result columns as object properties
-  - _map(callable $func) : bool — iterates over result data
+DatabaseModel (abstract)
+  Constructor: (ModelTemplate) -> runs the query immediately
+  _map(callable) : bool
+    -> Calls the function with each ModelRow, stops if it returns a falsy value
+       other than null. Returns false if there is no row.
 
-ModelTemplate (final):
-  - Properties: $_dbName, $_table, $_rows, $_count, $_conditions
-  - _template() -> returns configured QueryBuilder ready for _send()
+ModelTemplate (final): (string $_dbName, string $_table, array $_conditions)
+  -> SELECT * with these conditions, MySQL only
+
+ModelRow (final, extends stdClass): one property per column
+
+  class ActiveUsers extends DatabaseModel {
+      public function __construct(){
+          parent::__construct(new ModelTemplate('blog', 'users', ['active' => 1]));
+      }
+  }
 
 
 ================================================================================
-16. CACHE SYSTEM
+17. CACHE SYSTEM (src/Aether/Cache/)
 ================================================================================
 
---- 16.1 CacheInterface (src/Aether/Cache/CacheInterface.php) ---
+CacheInterface:
+  _get(key, default = null), _getFallback(key, callable), _set(key, value, ttl = 0),
+  _delete(key), _clear(), _has(key)
+  -> _getFallback() does not store the computed value: the callable must do it
 
-Contract: _get, _getFallback, _set, _delete, _clear, _has
+CacheFactory::_get(CacheAdapterEnum) : CacheInterface
+CacheAdapterEnum: FILES, APCU, REDIS, MEMCACHED (falls back to APCu)
 
+Apcu:   Memory shared by the workers of one server. _clear() empties everything.
+Files:  storage/cache/ or CACHE_FILES_PATH, {sha256(key)}.cache.json,
+        content {"v": value, "e": expiration timestamp, 0 = never}
+Redis:  REDIS_ADDRESS, REDIS_PORT. Values are stored as strings: encode arrays
+        yourself. _clear() runs flushDB.
 
---- 16.2 CacheFactory (src/Aether/Cache/CacheFactory.php) ---
+--- APCu keys used by the framework ---
 
-  static _get(CacheAdapterEnum $adapter) : CacheInterface
-
-
---- 16.3 CacheAdapterEnum (src/Aether/Cache/Adapter/CacheAdapterEnum.php) ---
-
-  FILES, APCU, REDIS, MEMCACHED (memcached falls back to APCu)
-  _make() -> instantiates correct adapter
-
-
---- 16.4 APCu Adapter (src/Aether/Cache/Adapter/Apcu.php) ---
-
-Wraps apcu_fetch, apcu_store, apcu_delete, apcu_clear_cache.
-Additional: _getFallback(string $key, callable $fallback) : mixed
-  -> Returns cached value if hit, else calls fallback
-
-Used by: route table caching, env caching, rate limiting, HTTP filtering
-
-
---- 16.5 File Adapter (src/Aether/Cache/Adapter/Files.php) ---
-
-Storage: storage/cache/ (or CACHE_FILES_PATH env var)
-Filename: SHA256(key) + ".cache.json"
-Format: { "v": value, "e": expiresAt (unix timestamp, 0=never) }
-
-Uses IoServiceHub for all file/folder operations.
-Additional: _getFallback() same pattern as APCu.
-
-
---- 16.6 Redis Adapter (src/Aether/Cache/Adapter/Redis.php) ---
-
-Uses PHP's Redis extension (phpredis).
-Config: REDIS_ADDRESS, REDIS_PORT from .env
-Wraps: get, set/setEx, del, exists, flushDB
-Additional: _getFallback() same pattern.
-Throws CacheRedisException if config missing.
+  env://                        .env content (10 min)
+  aether::routes::compiled//    Route table (1 h)
+  ratelimit://{ip}              Rate limiting
+  filtering://{method}:{ip}:{route}
+  lb://roundrobin               Next backend index
+  {backend name}                Backend::_saveCache()
 
 
 ================================================================================
-17. CONFIGURATION SYSTEM
+18. CONFIGURATION SYSTEM (src/Aether/Config/)
 ================================================================================
 
---- 17.1 ProjectConfig (src/Aether/Config/ProjectConfig.php) ---
+ProjectConfig (final):
+  _load()                      Merges .env into $_ENV
+  _get(key, default = null)    Key converted to uppercase
 
-Namespace: Aether\Config
-Class: ProjectConfig (final)
+EnvDataUnpacker (final):
+  - Reads .env through APCu for 10 minutes: restart PHP (or clear APCu) to apply a
+    change immediately
+  - EnvConfigException if missing or empty
 
-  static _load() -> merges EnvDataUnpacker()->_raw() into $_ENV
-  static _get(string $key, mixed $default = null) : mixed -> $_ENV[strtoupper($key)] ?? $default
-  private static _ensureLoaded() -> lazy-loads if $_ENV is empty
+EnvParser reads KEY=value lines. Inline comments are NOT supported: they would be
+part of the value.
 
+Configable (interface): _unpack(array), _pack(Configable)
 
---- 17.2 EnvDataUnpacker (src/Aether/Config/EnvDataUnpacker.php) ---
+--- .env variables ---
 
-Namespace: Aether\Config
-Class: EnvDataUnpacker (final)
-
-Constructor:
-  - Uses APCu fallback cache pattern (key: "env://", TTL: 10 minutes)
-  - On cache miss: reads .env via IOFile::_open(IOTypeEnum::ENV, _root(".env"))->_readDecoded()
-  - Stores result in APCu for subsequent requests
-  - Throws EnvConfigException if missing/invalid
-
-Methods: _get(key), _raw() : array
-
-
---- 17.3 Configable Interface (src/Aether/Config/Configable.php) ---
-
-  _unpack(array $data) : Configable — array to class
-  _pack(Configable $config) : array — class to array
-
-
---- 17.4 .env Variables ---
-
-  PROJECT_NAME              App name
-  DATABASE_ADDRESS          DB host (127.0.0.1)
-  DATABASE_USERNAME         DB user
-  DATABASE_PASSWORD         DB password
-  AUTH_DATABASE_GATEWAY     Database name for auth
-  AUTH_TABLE_GATEWAY        Users table name
-  COOKIE_SESSION_TTL        Session TTL in days
-  SESSION_FOLDER_PATH       Session file storage path
-  SESSION_HMAC              HMAC key for session signing
-  SESSION_COOKIE_SECURE     Force Secure cookie (0/1)
-  RATELIMIT_SECOND_INTERVAL Rate limit window (seconds)
-  RATELIMIT_MAX_LIMIT       Max requests per window
-  MAINTENANCE               Maintenance mode (true/false)
-  REDIS_ADDRESS             Redis host
-  REDIS_PORT                Redis port
-  HTTP_FOLLOW_REDIRECTS     Follow redirects in HTTP client (0/1)
-  HTTP_ALLOW_PRIVATE        Allow private IPs in HTTP client (0/1)
-  ENABLE_ROUTE_CACHING      Enable APCu route caching (truthy)
-  JWT_SECRET                Secret key for JWT signing
-  JWT_TTL                   JWT token TTL in seconds (default 3600)
-  CACHE_FILES_PATH          Custom file cache directory path
+  PROJECT_NAME               App name
+  DATABASE_ADDRESS           MySQL host
+  DATABASE_USERNAME          MySQL user
+  DATABASE_PASSWORD          MySQL password
+  AUTH_DATABASE_GATEWAY      Auth database name
+  AUTH_TABLE_GATEWAY         Users table name
+  COOKIE_SESSION_TTL         Session lifetime, in days
+  SESSION_FOLDER_PATH        Session folder, relative to public/
+  SESSION_HMAC               Session signing key
+  SESSION_COOKIE_SECURE      1 on HTTPS, 0 otherwise
+  ENABLE_ROUTE_CACHING       1 or 0 ("false" counts as enabled)
+  RATELIMIT_SECOND_INTERVAL  Window, in seconds
+  RATELIMIT_MAX_LIMIT        Requests per window
+  MAINTENANCE                "true" to enable
+  REDIS_ADDRESS, REDIS_PORT  Redis server
+  JWT_SECRET                 JWT signing key
+  JWT_TTL                    JWT lifetime, in seconds
+  HTTP_FOLLOW_REDIRECTS      1 or 0
+  HTTP_ALLOW_PRIVATE         1 disables the SSRF protection. .env.example has 1.
+  CACHE_FILES_PATH           Optional, file cache folder
 
 
 ================================================================================
-18. FILE I/O SYSTEM
+19. FILE I/O SYSTEM (src/Aether/IO/)
 ================================================================================
 
---- 18.1 IOTypeEnum (src/Aether/IO/IOTypeEnum.php) ---
+IOTypeEnum: TEXT, JSON, XML, PHP, JS, CSS, YAML, ENV, CSV, PNG, JPG, WEBP, GIF, PDF,
+            OTHER
 
-Enum cases: TEXT, JSON, XML, PHP, JS, CSS, YAML, ENV, CSV, PNG, JPG, WEBP, GIF, PDF, OTHER
+IOFile (final) and IOStream (final) share:
+  _write(mixed, bool $_append = false), _writeLine(string, ?int),
+  _read() : ?string, _readLines() : array, _readDecoded() : mixed,
+  _delete() : bool, static _open(IOTypeEnum, string)
 
+  IOFile    file_get_contents / file_put_contents with LOCK_EX
+  IOStream  fopen with flock, plus:
+            _readEachLine(callable(string $line, int $number)) — return false to stop
 
---- 18.2 IOFile (src/Aether/IO/IOFile.php) ---
+IOFolder (final):
+  _getPath(), _exist(), _create(bool $_check = false), _setPerm(int),
+  _listFiles(string $_pattern), _createFile(string), _getFile(string, bool),
+  _setFilePerm(string, int), static _path(string)
 
-Namespace: Aether\IO
-Class: IOFile (final)
-
-File operations using file_get_contents/file_put_contents.
-
-Methods:
-  _write(mixed $content, bool $append = false) : ?IOFile
-    -> Uses parser to encode, LOCK_EX for atomicity
-  _writeLine(string $line, ?int $lineNumber) : ?IOFile
-    -> Append or insert at specific line
-  _read() : ?string -> raw file content
-  _readLines() : array -> FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES
-  _readDecoded() : mixed -> reads then decodes via parser
-  _delete() : bool -> unlink
-  static _open(IOTypeEnum, string $path) : IOFile
-
-
---- 18.3 IOStream (src/Aether/IO/IOStream.php) ---
-
-Namespace: Aether\IO
-Class: IOStream (final)
-
-Stream-based I/O using fopen/flock (shared/exclusive locks).
-
-Same interface as IOFile but with:
-  - Explicit flock(LOCK_EX) for writes (mode 'wb' or 'ab')
-  - flock(LOCK_SH) for reads (mode 'rb')
-  - _readEachLine(callable $callback) : IOStream
-    -> Line-by-line streaming, callback receives (string $line, int $lineNumber)
-    -> If callback returns false, reading stops early
-
-  static _open(IOTypeEnum, string $path) : IOStream
-
-
---- 18.4 IOFolder (src/Aether/IO/IOFolder.php) ---
-
-Namespace: Aether\IO
-Class: IOFolder (final)
-
-Methods:
-  _getPath() : string
-  _exist() : bool -> is_dir
-  _setPerm(int $perms) : bool -> chmod
-  _create(bool $check = false) : bool -> mkdir recursive (0777)
-  _listFiles(string $pattern) : array|false -> glob
-  _createFile(string $name) : ?IOFile
-  _getFile(string $name, bool $forceCreate = false) : ?IOFile
-  _setFilePerm(string $file, int $perms) : bool
-  static _path(string $path) : IOFolder
-
-
---- 18.5 Parsers (src/Aether/IO/Parser/) ---
-
-ParserInterface: _encode(mixed) : string, _decode(string) : mixed
-
-JsonParser:
-  _encode -> json_encode(data, PRETTY_PRINT | UNESCAPED_UNICODE) + newline
-  _decode -> json_decode(content, assoc=true), null on error
-
-EnvParser:
-  _encode -> "KEY=value\n" format from array
-  _decode -> splits on "=", trims quotes, skips lines without =
-
-Default (anonymous class for TEXT/OTHER):
-  _encode -> is_string ? passthrough : var_export
-  _decode -> passthrough
+Parsers (Parser/): JsonParser and EnvParser. Other types are read and written as is.
 
 
 ================================================================================
-19. VIEW SYSTEM
+20. VIEW SYSTEM (src/Aether/View/)
 ================================================================================
 
-ViewInstance (src/Aether/View/ViewInstance.php)
+ViewInstance (final), usually called through Controller::_render():
+  - Views live in public/views/, path without extension
+  - Path checked: no "..", allowed characters only, must stay inside views/
+  - Variables extracted with EXTR_SKIP
+  - No automatic escaping: use htmlspecialchars() in templates
+  - _setExtension(): with anything but "php", the file is printed, not executed
 
-Namespace: Aether\View
-Class: ViewInstance (final, implements ViewInterface)
-
-PHP template renderer with security hardening.
-
-Properties: $_path, $_vars, static $_ext = "php"
-
-_render():
-  1. Resolve views root: realpath("views") (relative to public/)
-  2. Validate path: no "..", no absolute, regex /^[a-zA-Z0-9_.\-\/]+$/
-  3. Build full path: viewsRoot/path.{ext}
-  4. realpath() check: must stay within viewsRoot (no traversal)
-  5. If extension != "php" -> file_get_contents (no execution)
-  6. If extension == "php":
-     - extract($vars, EXTR_SKIP) -> make vars available
-     - ob_start() + require_once + ob_get_clean() + echo
-
-Static:
-  _make(string $path, array $vars) -> shortcut constructor + render
-  _getExtension() / _setExtension() -> default "php", configurable
-
-ViewInterface:
-  _render(), static _make(string $path, array $vars)
+Throws ViewTemplateException.
 
 
 ================================================================================
-20. MODULE SYSTEM
+21. MODULE SYSTEM
 ================================================================================
 
---- 20.1 Module Core (src/Aether/Modules/) ---
-
-ModuleInterface:
-  _getName() : string, _getVersion() : float, _getDescription() : string, _onLoad()
+--- 21.1 Core (src/Aether/Modules/) ---
 
 AetherModule (abstract, extends ModuleFactory, implements ModuleInterface):
-  Properties: $_name, $_version, $_description
-  Constructor: (string $name, float $version, string $description)
-  Abstract: _onLoad() : void, static _make() : AetherModule
+  Constructor: (string $_name, float $_version, string $_description)
+  _getName(), _getVersion(), _getDescription()
+  abstract _onLoad() : void, abstract static _make() : AetherModule
 
 ModuleFactory (abstract):
-  static _load(array $modules) : void
-    -> Instantiates each, verifies instanceof AetherModule, calls _onLoad()
-  static _isLoaded(string $class) : bool
-  abstract static _make() : AetherModule
+  static _load(array $_modules) : void     Instantiates each, calls _onLoad()
+  static _isLoaded(string $_class) : bool
+
+A module lives in modules/{Name}/src/, namespace Aether\Modules\{Name}, with a
+module.yml descriptor (not read by the framework). Load it from App::_run().
 
 
---- 20.2 Module Location ---
+--- 21.2 AetherCLI ---
 
-Modules live in /modules/ at project root (NOT in src/).
-Autoload mapping: Aether\Modules\{ModuleName}\... -> modules/{ModuleName}/src/...
+Entry: bin/aether, to run from bin/:  php aether {command}:{prototype} {args}
 
+  make:controller {Name}      Creates {Name}Controller.php
+  make:file {path}
+  make:folder {path}
+  source:db {file.json}       Creates databases and tables from a JSON schema
+  source:script {path}        Runs a BaseScript located in ./bin/scripts/
+  database:shell              Lists databases and tables (in progress)
+  database:import | export    Stubs
+  setup[:dev|:prod]           Runs the commands listed in ./Aetherfile[.dev|.prod]
 
---- 20.3 AetherCLI Module (modules/AetherCLI/) ---
+Classes: Kernel, Cli/ (CliArgParser, CliLogger, CliColorEnum), Command/ (Command,
+CommandDispatcher, List/), Script/ (BaseScript, ScriptInterface)
 
-Namespace: Aether\Modules\AetherCLI
-
-Kernel (extends AetherModule):
-  - Name: "Aether-CLI", version 1.0
-  - _onLoad(): prints ASCII banner, parses CLI args, registers commands, dispatches
-
-Components:
-  - Cli/CliArgParser: parses $argv into structured array
-  - Cli/CliLogger: colored terminal output with ASCII art
-  - Cli/CliColorEnum: ANSI color codes with _paint() method
-  - Command/CommandDispatcher: registers + matches commands
-  - Commands:
-    - SetupCommand: project initialization
-    - MakeCommand: scaffolding (make:controller, etc.)
-    - SourceCommand: source:[script|db]
-      - source:script {path} — loads + executes a BaseScript from bin/scripts/ (path-jailed)
-      - source:db {file.json} — imports JSON schema into MySQL (CREATE DATABASE + CREATE TABLE)
-    - DatabaseCommand: database:[shell|import|export]
-      - database:shell — lists all databases + tables (REPL in progress)
-      - database:import / database:export — stubs (import already handled by source:db)
-  - Script/BaseScript (abstract): base for custom scripts
-  - Script/ScriptInterface: contract
-
-CLI entry: bin/aether (loads ProjectConfig, then ModuleFactory with CliKernel)
+A script extends BaseScript and implements _onLoad() : void and _onRun() : bool.
 
 
---- 20.4 I18n Module (modules/I18n/) ---
+--- 21.3 I18n ---
 
-Namespace: Aether\Modules\I18n
+  __('admin.users')
+  __('price_total', ['{price}' => 10], 'fr_FR')
 
-I18N (extends AetherModule):
-  - Name: "I18n Module", version 1.0
-  - _onLoad(): loads "en_EN" language file, includes I18nFunctionHelper.php
-  - static __($identifier, ?$params, ?$language) : string -> translates key
-
-Components:
-  - Lang/LangHandler: loads/manages language files, resolves keys
-  - I18nFunctionHelper.php: registers global __() function
+  - Files: modules/I18n/lang/{xx}/{xx}_{XX}.json, nested keys separated by dots
+  - English loaded by default. Passing a language switches it for the next calls too.
+  - A missing key returns the identifier
 
 
---- 20.5 Analytics Module (modules/Analytics/) ---
+--- 21.4 Analytics ---
 
-Namespace: Aether\Modules\Analytics
+Logs each request into modules/Analytics/ressources/db.sqlite: IP, user agent,
+protocol, domain, route, method, data, timestamp.
+  WARNING: request bodies are stored as is, passwords included.
 
-Self-hosted, zero-JS, server-side HTTP analytics.
-Storage: SQLite database at modules/Analytics/ressources/db.sqlite (auto-created).
+Statistics: _getAllVisitorCount(), _getUniqueVisitorCount(),
+            _getPageVisitorCount(route), _getUniquePageVisitorCount(route)
+  -> The last one builds raw SQL: never give it user input.
 
-Analytics (extends AetherModule):
-  - Name: "Analytics Module", version 1.0
-  - static $_path: path to SQLite DB
-  - _onLoad():
-    1. HttpPacketModel::_build() — captures current request
-    2. _initDatabase() — CREATE TABLE IF NOT EXISTS analytics (ip_addr, user_agent, protocol, domain, route, http_method, http_data, phptimestamp)
-    3. LogProvider->_log($httpPacket) — persists to DB
-  - _initDatabase(): raw CREATE TABLE via SQLite driver
 
-HttpPacketModel (final):
-  - Captures: protocol (http/https), domain, route, method, body/query data, IP, user-agent, timestamp
-  - static _build(): auto-detects HTTPS, parses REQUEST_URI, reads php://input for POST/PUT/DELETE/PATCH, json_encode($_GET) for GET
-  - _craftUrl(): reconstructs full URL from components
+--- 21.5 Datastructures ---
 
-LogProvider (final):
-  - Constructor: opens SQLite connection, sets table to "analytics"
-  - _log(HttpPacketModel): INSERT all fields via QueryBuilder (safe, parameterized)
-  - _retrieve(key, val): SELECT * WHERE key=val via QueryBuilder
-  - _distinct(key): raw SELECT DISTINCT
-  - _distinctRetrieve(key, v1, v2): raw SELECT DISTINCT WHERE
-  - _count(key): COUNT via QueryBuilder
-
-Statistics (final):
-  - static _getAllVisitorCount(): total rows in analytics table
-  - static _getUniqueVisitorCount(): DISTINCT ip_addr count
-  - static _getPageVisitorCount(route): visits to specific route
-  - static _getUniquePageVisitorCount(route): unique IPs for a route
-
-Usage: add Analytics::class to ModuleFactory::_load([]) in App.php
+Stub: Main module class with an empty _onLoad().
 
 
 ================================================================================
-21. EVENT & TASK SYSTEM (placeholders)
+22. EVENT & TASK (placeholders)
 ================================================================================
 
-EventDispatcher (src/Aether/Event/EventDispatcher.php):
-  Namespace: Aether\Event — Class: EventDispatcher — #todo
-
-TaskScheduler (src/Aether/Task/TaskScheduler.php):
-  Namespace: Aether\Task — Class: TaskScheduler — #todo
+  src/Aether/Event/EventDispatcher.php   Not implemented
+  src/Aether/Task/TaskScheduler.php      Not implemented
 
 
 ================================================================================
-22. EXCEPTION SYSTEM
+23. EXCEPTION SYSTEM (src/Aether/Exception/)
 ================================================================================
 
-All in src/Aether/Exception/:
+  AetherException                 Base exception
+  DatabaseConnectionException     PDO connection failure
+  CacheRedisException             Missing Redis configuration
+  EnvConfigException              Missing or empty .env
+  RouterControllerException       Invalid controller, attribute or callable
+  SessionConfigurationException   Missing session configuration
+  ViewTemplateException           Invalid view path, missing template
 
-  AetherException             — Base framework exception
-  DatabaseConnectionException — PDO connection failures
-  CacheRedisException         — Redis config/connection errors
-  EnvConfigException          — Missing/invalid .env
-  RouterControllerException   — Reflection failures, missing routes
-  SessionConfigurationException — Missing session config
-  ViewTemplateException       — Invalid view path, template not found
-
-
-================================================================================
-23. TESTING
-================================================================================
-
-Framework: PHPUnit
-Config: phpunit.xml (bootstrap: tests/bootstrap.php, directory: tests/Unit)
-
-Test files:
-  Cache/Adapter/CacheAdapterEnumTest.php
-  Database/Drivers/DatabaseDriverEnumTest.php
-  Database/QueryBuilderTest.php
-  Enum/BasicEnumsTest.php
-  Http/HttpParameterUnpackerTest.php
-  Http/Methods/HttpMethodEnumTest.php
-  Http/Response/Format/HttpResponseFormatEnumTest.php
-  IO/Parser/EnvParserTest.php
-  IO/Parser/JsonParserTest.php
-  Modules/AetherCLI/Cli/CliColorEnumTest.php
-  Router/Route/RouteTest.php
-  Security/PasswordHashingTraitTest.php
-  Security/Token/HmacSignatureTest.php
-  Security/UserInputValidatorTraitTest.php
-  Utils/IdsMapTest.php
+RoundRobinStrategy throws a native RuntimeException on an empty pool.
 
 
 ================================================================================
-24. BENCHMARKS
+24. TESTING & BENCHMARKS
 ================================================================================
 
-BootTimeBench.php:
-  - Measures framework boot time
-  - Uses __boot_time_template.php for isolated measurement
+PHPUnit (not bundled), configured by phpunit.xml. Suite in tests/Unit:
+  Cache, Database, Enum, Http, IO, Modules, Router, Security, Utils
+  No test covers the Kernel or the load balancer yet.
+
+benchmarks\BootTimeBench::_wrap(callable) : float     Duration in milliseconds
+
+  $time = \benchmarks\BootTimeBench::_wrap(function (){
+      (new \App\App())->_run();
+  });
+  error_log($time . " ms");
+
+  - Log it, never print it, in the load balancer role (see section 6)
+  - Not reached when the controller answers with HttpResponse::_send() (exit)
 
 
 ================================================================================
-25. WEB SERVER CONFIGURATION
+25. INSTALLER (install.sh)
 ================================================================================
 
-.htaccess (public/):
-  - RewriteEngine on
-  - Blocks ALL .php files EXCEPT index.php
-  - All non-file/non-directory requests -> index.php
+  1. Clones the repository
+  2. Asks for the app name and version
+  3. Services: Database, Event, Task, Http/Auth, Http/Session
+     Modules: I18n, Analytics, CLI
+     -> What is not selected is deleted
+  4. Fills .env from .env.example, writes public/.htaccess, renames the folder
+
+The load balancer is not an option yet: it is always installed.
+
+
+================================================================================
+26. WEB SERVER CONFIGURATION
+================================================================================
+
+public/ is the document root.
+
+public/.htaccess:
+  - Existing files are served directly, everything else goes to index.php
+  - Blocks every .php file except index.php, and .env / .ht* files
   - DirectorySlash Off
-  - Blocks access to .env, .ht*, and .sql files
+
+Development: php -S localhost:8000 -t public/
 
 
 ================================================================================
-26. DESIGN PATTERNS USED
+27. DESIGN PATTERNS
 ================================================================================
 
-  - Service Locator / Facade: Aether() global accessor
-  - Inheritance-based App: App extends Aether core
-  - Middleware Pipeline: functional array_reduce composition
-  - Strategy Pattern: database drivers, cache adapters, response formats
-  - Gateway Pattern: auth gateways (login, register, logout)
-  - Factory Method: CacheFactory, RequestFactory, ResponseFactory
-  - Template Method: AetherModule (_onLoad hook), DatabaseModel (_build)
-  - Annotation-based routing: PHPDoc reflection at boot, optionally cached
-  - HMAC-signed storage: session tamper protection
-  - Lazy singleton: ServiceManager via ??= operator
-  - RFC 9110 method semantics: MethodInterface with safe/cacheable/body flags
-  - APCu fallback pattern: _getFallback(key, callable) for transparent caching
+  - Template Method: Kernel -> Aether / LoadBalancer -> App / Balancer
+  - Strategy: balancing strategies, database drivers, cache adapters
+  - Proxy: ProxyForwarder
+  - Service Locator: Aether()
+  - Lazy singleton: ServiceManager and its hubs (??=)
+  - Pipeline: middlewares composed with array_reduce
+  - Gateway: login, register, logout
+  - Factory: CacheFactory, RequestFactory, ResponseFactory, enums with _make()
+  - Attribute-based routing: reflection, optionally cached
 
 
 ================================================================================
-27. NAMING CONVENTIONS
+28. NAMING CONVENTIONS
 ================================================================================
 
-  - All public methods prefixed with underscore: _methodName()
-  - All private/protected properties prefixed with underscore: $_property
-  - Protected/private methods: __methodName() (double underscore for core init)
-  - Enums use PascalCase values
-  - Namespaces mirror directory structure
-  - Interfaces suffixed with "Interface"
-  - Traits suffixed with "Trait"
-  - Exception classes suffixed with "Exception"
-  - Service hubs suffixed with "ServiceHub"
-  - Final classes for leaf implementations (drivers, handlers, adapters)
+  - Methods: _methodName(), with __init() for the core boot
+  - Properties and parameters: $_name. Local variables: $name
+  - Enum cases and constants: UPPER_CASE
+  - Return type written " : type", comments written "# - Comment"
+  - PHPDoc on every property and method
+  - Suffixes: Interface, Trait, Exception, Enum, Middleware, Strategy, ServiceHub
+  - Classes meant as leaves are final
+  - Namespaces mirror the directory structure
 
 
 ================================================================================
-28. NAMESPACE MAP (complete)
+29. NAMESPACE MAP
 ================================================================================
 
-  Aether\                              -> src/Aether/Aether.php
-  Aether\Cache\                        -> src/Aether/Cache/
-  Aether\Cache\Adapter\                -> src/Aether/Cache/Adapter/
-  Aether\Config\                       -> src/Aether/Config/
-  Aether\Database\                     -> src/Aether/Database/
-  Aether\Database\Drivers\             -> src/Aether/Database/Drivers/
-  Aether\Database\Drivers\List\        -> src/Aether/Database/Drivers/List/
-  Aether\Database\Models\              -> src/Aether/Database/Models/
-  Aether\Event\                        -> src/Aether/Event/
-  Aether\Exception\                    -> src/Aether/Exception/
-  Aether\Http\                         -> src/Aether/Http/
-  Aether\Http\Auth\                    -> src/Aether/Http/Auth/
-  Aether\Http\Auth\Controller\         -> src/Aether/Http/Auth/Controller/
-  Aether\Http\Auth\Gateway\            -> src/Aether/Http/Auth/Gateway/
-  Aether\Http\Auth\User\               -> src/Aether/Http/Auth/User/
-  Aether\Http\Auth\User\Permission\    -> src/Aether/Http/Auth/User/Permission/
-  Aether\Http\Methods\                 -> src/Aether/Http/Methods/
-  Aether\Http\Request\                 -> src/Aether/Http/Request/
-  Aether\Http\Response\                -> src/Aether/Http/Response/
-  Aether\Http\Response\Format\         -> src/Aether/Http/Response/Format/
-  Aether\Http\Router\                  -> src/Aether/Http/Router/
-  Aether\Http\Router\Controller\       -> src/Aether/Http/Router/Controller/
-  Aether\Http\Router\Route\            -> src/Aether/Http/Router/Route/
-  Aether\Http\Session\                 -> src/Aether/Http/Session/
-  Aether\Http\Session\Security\        -> src/Aether/Http/Session/Security/
-  Aether\IO\                           -> src/Aether/IO/
-  Aether\IO\Parser\                    -> src/Aether/IO/Parser/
-  Aether\Middleware\                   -> src/Aether/Middleware/
-  Aether\Middleware\Stack\             -> src/Aether/Middleware/Stack/
-  Aether\Modules\                      -> src/Aether/Modules/ (core contracts)
-  Aether\Modules\AetherCLI\           -> modules/AetherCLI/src/
-  Aether\Modules\I18n\                -> modules/I18n/src/
-  Aether\Modules\Analytics\           -> modules/Analytics/src/
-  Aether\Security\                     -> src/Aether/Security/
-  Aether\Security\Token\               -> src/Aether/Security/Token/
-  Aether\Service\                      -> src/Aether/Service/
-  Aether\Service\Hub\                  -> src/Aether/Service/Hub/
-  Aether\Task\                         -> src/Aether/Task/
-  Aether\Utils\                        -> src/Aether/Utils/
-  Aether\View\                         -> src/Aether/View/
-  App\                                 -> app/App/
-  App\Controller\                      -> app/App/Controller/
-  App\Controller\Api\                  -> app/App/Controller/Api/
+  Aether\                            -> src/Aether/ (Kernel, Aether, LoadBalancer)
+  Aether\Balancer\                   -> src/Aether/Balancer/
+  Aether\Balancer\Strategy\          -> src/Aether/Balancer/Strategy/
+  Aether\Cache\                      -> src/Aether/Cache/
+  Aether\Cache\Adapter\              -> src/Aether/Cache/Adapter/
+  Aether\Config\                     -> src/Aether/Config/
+  Aether\Database\                   -> src/Aether/Database/
+  Aether\Database\Drivers\           -> src/Aether/Database/Drivers/
+  Aether\Database\Drivers\List\      -> src/Aether/Database/Drivers/List/
+  Aether\Database\Models\            -> src/Aether/Database/Models/
+  Aether\Event\                      -> src/Aether/Event/
+  Aether\Exception\                  -> src/Aether/Exception/
+  Aether\Http\                       -> src/Aether/Http/
+  Aether\Http\Auth\                  -> src/Aether/Http/Auth/
+  Aether\Http\Auth\Controller\       -> src/Aether/Http/Auth/Controller/
+  Aether\Http\Auth\Gateway\          -> src/Aether/Http/Auth/Gateway/
+  Aether\Http\Auth\User\             -> src/Aether/Http/Auth/User/
+  Aether\Http\Auth\User\Permission\  -> src/Aether/Http/Auth/User/Permission/
+  Aether\Http\Methods\               -> src/Aether/Http/Methods/
+  Aether\Http\Request\               -> src/Aether/Http/Request/
+  Aether\Http\Response\              -> src/Aether/Http/Response/
+  Aether\Http\Response\Format\       -> src/Aether/Http/Response/Format/
+  Aether\Http\Router\                -> src/Aether/Http/Router/
+  Aether\Http\Router\Controller\     -> src/Aether/Http/Router/Controller/
+  Aether\Http\Router\Route\          -> src/Aether/Http/Router/Route/
+  Aether\Http\Session\               -> src/Aether/Http/Session/
+  Aether\Http\Session\Security\      -> src/Aether/Http/Session/Security/
+  Aether\IO\                         -> src/Aether/IO/
+  Aether\IO\Parser\                  -> src/Aether/IO/Parser/
+  Aether\Middleware\                 -> src/Aether/Middleware/
+  Aether\Middleware\Stack\           -> src/Aether/Middleware/Stack/
+  Aether\Modules\                    -> src/Aether/Modules/ (contracts)
+  Aether\Modules\{Name}\             -> modules/{Name}/src/
+  Aether\Security\                   -> src/Aether/Security/
+  Aether\Security\Token\             -> src/Aether/Security/Token/
+  Aether\Service\                    -> src/Aether/Service/
+  Aether\Service\Hub\                -> src/Aether/Service/Hub/
+  Aether\Task\                       -> src/Aether/Task/
+  Aether\Utils\                      -> src/Aether/Utils/
+  Aether\View\                       -> src/Aether/View/
+  App\                               -> app/App/
+  App\Controller\                    -> app/App/Controller/
+  App\Controller\Api\                -> app/App/Controller/Api/
+
+
+================================================================================
+30. KNOWN LIMITATIONS
+================================================================================
+
+Load balancer:
+  - No health check, no automatic failover, no WebSocket, no HTTPS to backends
+  - Weighted and least connections strategies are stubs
+  - RatelimitMiddleware and HttpFilteringMiddleware use REMOTE_ADDR: behind the
+    balancer, all visitors look like a single one
+
+Application:
+  - Modules are loaded before the kernel boot in App::_run(): a module using
+    Aether() in _onLoad() (Analytics for example) needs the helpers loaded first
+  - HttpContext needs a User-Agent header, and fails on PATCH, OPTIONS and HEAD
+  - CsrfMiddleware never reads the X-CSRF-Token request header, and a non-JSON body
+    makes HttpParameterUnpacker fail
+  - PermissionLayer::_deletePermission() uses _ENV instead of $_ENV, so
+    UserInstance::_removePerm() fails
+  - AuthApiController routes are not registered (section 13)
+
+CLI:
+  - make:controller still generates PHPDoc routes: replace them with #[Route]
+  - source:script looks for ./bin/scripts/, while bin/aether expects to run from
+    bin/
+
+Tests:
+  - tests/bootstrap.php looks for modules in src/Aether/Modules/ instead of modules/
 
 
 ================================================================================

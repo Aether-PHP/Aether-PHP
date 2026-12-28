@@ -6,3 +6,4 @@ storage/sessions/sess_*
 storage/cache/*
 *.sqlite
 *.cache.json
+notes.txt
