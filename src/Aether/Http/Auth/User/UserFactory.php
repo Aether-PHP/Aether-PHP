@@ -51,6 +51,11 @@ class UserFactory {
             return null;
 
         $frmSession = Aether()->_session()->_get()->_getValue(self::SESSION_KEY);
+
+        # - Invalid signature, or session written with an older format : the user has to log in again
+        if (!is_array($frmSession))
+            return null;
+
         return new UserInstance($frmSession["id"], $frmSession["username"], $frmSession["email"], $frmSession["perms"]);
     }
 

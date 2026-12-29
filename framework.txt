@@ -5,7 +5,8 @@ Version: 4.2+ (Kernel / LoadBalancer architecture)
 PHP: 8.3+ (strict_types=1 everywhere)
 Dependencies: 0 (no Composer, no vendor)
 Required extension: APCu (.env loading always goes through it)
-Optional extensions: PDO (database), cURL (HTTP client, load balancer), Redis
+Optional extensions: PDO (database), cURL (HTTP client, load balancer), Redis,
+                     Fileinfo (uploaded files)
 Footprint: < 1 MB
 License: Source-Available (use OK, redistribution forbidden)
 Author: dawnl3ss (Alexandre VOISIN)
@@ -49,7 +50,7 @@ HTTP request
   -> public/index.php
     -> require ../autoload.php
     -> (new \App\App())->_run()
-      1. Sets self::$_middlewares
+      1. Sets $this->_middlewares
       2. ModuleFactory::_load([...])
       3. Aether::_runCore(KernelStateEnum)
          a. Kernel::__init(MODE_APP, state)
@@ -58,7 +59,7 @@ HTTP request
             - include_once CoreHelperFunctions.php (Aether(), _debug(), _root())
             - ProjectConfig::_load() -> merges .env into $_ENV (APCu, 10 min)
          b. SessionHandler::_load() -> starts the session
-         c. Pipeline::_run(self::$_middlewares, ControllerGateway::_link())
+         c. Pipeline::_run($this->_middlewares, ControllerGateway::_link())
             - builds (or loads from APCu) the route table
             - Router::_run() -> route middlewares -> controller method
 
@@ -148,13 +149,13 @@ HTTP request
 
 Custom spl_autoload_register, no Composer:
 
-  Aether\Modules\{Name}\...  -> ../modules/{Name}/src/...  (falls back to src/)
-  Aether\...                 -> ../src/Aether/...
-  App\...                    -> ../app/App/...
-  benchmarks\...             -> ../benchmarks/...
-  bin\...                    -> ../bin/...
+  Aether\Modules\{Name}\...  -> {root}/modules/{Name}/src/...  (falls back to src/)
+  Aether\...                 -> {root}/src/Aether/...
+  App\...                    -> {root}/app/App/...
+  benchmarks\...             -> {root}/benchmarks/...
+  bin\...                    -> {root}/bin/...
 
-Paths are relative to the working directory: public/ for the web, bin/ for the CLI.
+Paths are built from __DIR__: they do not depend on the working directory.
 Loading is lazy: a class that is never used is never read.
 
 
@@ -170,11 +171,11 @@ Everything both roles need, and nothing else.
 Properties:
   - public static KernelModeEnum $_mode
   - public static KernelStateEnum $_state
-  - private static ServiceManager $_services   Lazy singleton
+  - private static ServiceManager $_services   Renewed at each __init()
 
 Methods:
   - protected __init(KernelModeEnum $_mode, KernelStateEnum $_state) : void
-    1. Stores mode and state
+    1. Stores mode and state, renews the ServiceManager
     2. STATE_DEV_ENV -> error_reporting(E_ALL), display_errors=1
     3. include_once CoreHelperFunctions.php
     4. ProjectConfig::_load()
@@ -210,13 +211,13 @@ Namespace: Aether
 Class: Aether (extends Kernel)
 
 Properties:
-  - public static array $_middlewares = []   Global middlewares, set by App::_run()
+  - protected array $_middlewares = []   Global middlewares, set by App::_run()
 
 Methods:
   - protected _runCore(KernelStateEnum $_state) : void
     1. $this->__init(KernelModeEnum::MODE_APP, $_state)
     2. SessionHandler::_load()
-    3. Pipeline::_run(self::$_middlewares, fn -> ControllerGateway::_link())
+    3. Pipeline::_run($this->_middlewares, fn -> ControllerGateway::_link())
 
 
 ================================================================================
@@ -229,13 +230,13 @@ Class: LoadBalancer (extends Kernel)
 HTTP (layer 7) load balancer.
 
 Properties:
-  - public static BackendPool $_pool
-  - private static string $_strategy    Strategy class name
+  - protected BackendPool $_pool
+  - private string $_strategy    Strategy class name
 
 Methods:
   - public _strategy(string $_strategy) : void
   - public _backends(array $_backends) : void
-    -> Both use ??= : only the first call counts
+    -> Stored on the instance : the last call wins
   - protected _runCore(KernelStateEnum $_state) : void
     1. __init(MODE_LOADBALANCER, $_state)
     2. Instantiates the strategy with the pool
@@ -374,13 +375,13 @@ Errors are logged with error_log(): "[ProxyForwarder] - ERROR - {backend} - ..."
 --- 8.1 App (extends Aether\Aether) ---
 
   public function _run() : void {
-      self::$_middlewares = [
+      $this->_middlewares = [
+          SecurityHeadersMiddleware::class,
+          CspMiddleware::class,
           MaintenanceMiddleware::class,
           RatelimitMiddleware::class,
           HttpFilteringMiddleware::class,
-          CsrfMiddleware::class,
-          SecurityHeadersMiddleware::class,
-          CspMiddleware::class
+          CsrfMiddleware::class
       ];
 
       ModuleFactory::_load([  ]);
@@ -433,7 +434,8 @@ SessionServiceHub:
 DatabaseServiceHub:
   _mysql(string $_dbname) : DatabaseWrapper
   _sqlite(string $_dbname) : DatabaseWrapper
-  -> One connection per "{driver}_{dbname}", kept in $_databases
+  -> One connection per "{driver}_{dbname}", kept in $_databases.
+     Each call returns its own builder on this shared connection.
 
 CacheServiceHub:
   _apcu() : Apcu
@@ -491,17 +493,16 @@ at this step. Route is also the runtime object stored in the router.
 
 --- 10.3 Router (final) ---
 
-Traits: UserInputValidatorTrait
-Methods supported: GET, POST, DELETE, PUT, QUERY
+Methods supported: GET, POST, DELETE, PUT, PATCH, OPTIONS, QUERY (HEAD uses the GET routes)
 
 _addRoute(string $method, string $route, $callable, array $middlewares) : Router
 _run() : bool
   1. URI path only, slashes trimmed
   2. Exact match, or {param} -> ([^/]+), first registered route wins
   3. Match -> _execute(): route middlewares, then the controller method with its
-     params passed through htmlspecialchars
-  4. No match -> 404 with an empty body
-     Unknown method (HEAD, PATCH, OPTIONS...) -> returns false, no 404
+     raw params (escape them when printing HTML)
+  4. URI known with other methods -> 405 with an Allow header, empty body
+     No match -> 404 with an empty body
 
 
 --- 10.4 Route, RouteInterface, Base (Route/) ---
@@ -537,19 +538,22 @@ MaintenanceMiddleware:
   - $_ENV["MAINTENANCE"] === "true" -> 503
 
 RatelimitMiddleware:
-  - APCu key "ratelimit://{REMOTE_ADDR}", fixed window
-  - RATELIMIT_MAX_LIMIT requests per RATELIMIT_SECOND_INTERVAL seconds -> else 403
-  - A refused request restarts the waiting period
+  - APCu key "ratelimit://{REMOTE_ADDR}:{window}", fixed window, atomic counter
+  - RATELIMIT_MAX_LIMIT requests per RATELIMIT_SECOND_INTERVAL seconds
+    -> else 429 with a Retry-After header
 
 HttpFilteringMiddleware:
-  - Skips GET. Blocks (403) the same METHOD:IP:ROUTE repeated within 1 second
-  - APCu key "filtering://{METHOD}:{IP}:{ROUTE}"
+  - Skips GET, HEAD, OPTIONS and QUERY
+  - Blocks (409) a strictly identical request repeated within 1 second: same IP,
+    session, credentials, method, URI and body
+  - APCu key "filtering://{sha256 of these values}"
 
 CsrfMiddleware (final):
   - GET/HEAD/OPTIONS: exposes the token in the X-CSRF-Token response header
-  - Others: expects "csrf_token" in a JSON body -> else 403
+  - Others: expects the X-CSRF-Token request header, or "csrf_token" in a form
+    or JSON body -> else 403
 
-SecurityHeadersMiddleware:
+SecurityHeadersMiddleware (keep it first, so that refusals get the headers too):
   - X-Content-Type-Options: nosniff
   - X-Frame-Options: DENY
   - Referrer-Policy: strict-origin-when-cross-origin
@@ -592,10 +596,11 @@ _getAttribute(string $_attr) : mixed    false if missing
 --- 12.3 HttpFile (final) ---
 
 Uploaded file, default maximum size 2 MB:
-  _checkExtensions() : bool   Case-sensitive
-  _checkMimeTypes() : bool    MIME type declared by the CLIENT
+  _checkExtensions() : bool   Case-insensitive
+  _checkMimeTypes() : bool    Detected from the content (finfo)
   _checkSize() : bool
-  _save(string $_path, bool $_override = false) : bool   Does not run the checks
+  _save(string $_path, bool $_override = false) : bool   Runs the 3 checks first, then
+                              moves the file (can only be saved once)
   _genRandomName() : string   32 hexadecimal characters
 
 
@@ -604,13 +609,21 @@ Uploaded file, default maximum size 2 MB:
 RequestFactory::_create(HttpMethodEnum, string $_destination) : HttpRequest
 
 _send() : ?HttpResponse
-  - null when blocked, unreachable or empty
-  - GET, POST, PUT, DELETE only, without custom headers or body
-  - 10 s timeout, redirects with HTTP_FOLLOW_REDIRECTS=1
+  - null when blocked, unreachable, or after more than 5 redirects
+  - GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD, QUERY
+  - 10 s timeout per hop, redirects with HTTP_FOLLOW_REDIRECTS=1
+  - Credentials headers are dropped when a redirect changes the origin
+
+_header(string $_name, string $_value) : self
+_headers(array $_headers) : self          name => value
+_body(string|array $_body) : self         Array -> JSON, string -> as is
+  -> InvalidArgumentException on an invalid header, or a body on GET
 
 SSRF protection:
   - http and https only
   - localhost, private and reserved IPs refused, after DNS resolution
+  - The connection is pinned to the checked IP (no DNS rebinding), proxies ignored
+  - Every redirect goes through the same checks
   - Disabled for the whole app with HTTP_ALLOW_PRIVATE=1
 
 
@@ -629,7 +642,6 @@ HttpResponseFormatEnum: JSON, HTML, XML, TEXT, PDF -> _get(), _make()
 --- 12.6 HTTP methods (Methods/) ---
 
 HttpMethodEnum: GET, POST, QUERY, PUT, DELETE, PATCH, OPTIONS, HEAD
-  _make() is not implemented for PATCH, OPTIONS and HEAD (TODO)
 
 MethodInterface (RFC 9110 semantics):
 
@@ -639,6 +651,9 @@ MethodInterface (RFC 9110 semantics):
   HttpPut      no     no         yes         yes
   HttpDelete   no     no         yes         no
   HttpQuery    yes    yes        yes         yes
+  HttpPatch    no     no         yes         yes
+  HttpOptions  yes    no         yes         no
+  HttpHead     yes    yes        no          no
 
 
 ================================================================================
@@ -657,11 +672,11 @@ AuthInstance (abstract): email, password, status, connection to AUTH_DATABASE_GA
 
 Gateways (Gateway/): _tryAuth() then _onSuccess() or _onFailure()
   LoginAuthGateway(email, password)
-    -> Verifies the hash, stores the user in session
+    -> Verifies the hash, renews the session id, stores the user in session
   RegisterAuthGateway(username, email, password)
     -> Refuses an existing email, inserts the user, logs them in
   LogoutAuthGateway()
-    -> Removes the user from the session
+    -> Drops the whole session (data and id), a new empty one is started
 
 UserInstance (extends PermissionLayer):
   _getUid(), _getUsername(), _getEmail()     The last two are HTML-escaped
@@ -696,12 +711,13 @@ SessionHandler (final), application role only:
 Session:
   _getValue(key) : mixed, _setValue(key, data), _valueExist(key), _removeValue(key)
   _getSessId(), _regenerateId()
+  _reset() : bool     Drops all the data and renews the id
 
 SessionSecurityLayer (abstract):
-  Format: base64( data + ":::" + HMAC-SHA256(data, SESSION_HMAC) )
+  Format: base64( HMAC-SHA256(key + ":" + json, SESSION_HMAC) + json )
   - Signed, NOT encrypted
   - null returned if the signature is invalid
-  - Arrays are stored as JSON
+  - Every value is stored as JSON: types are kept, objects come back as arrays
 
 
 ================================================================================
@@ -716,7 +732,7 @@ SessionSecurityLayer (abstract):
 
 --- 15.2 JWToken (Token/, final) ---
 
-HS256, signed with JWT_SECRET:
+HS256, signed with JWT_SECRET (32 characters minimum, else EnvConfigException):
   _encode(array $_payload, ?int $_ttl = null) : string   Adds iat, exp, nbf
   _decode(string) : array|false     Checks algorithm, signature, exp and nbf
   _verify(string) : bool
@@ -727,7 +743,9 @@ HS256, signed with JWT_SECRET:
 
 --- 15.3 Others ---
 
-  HmacSignature::_hmacEquals(signature, data) : bool     With SESSION_HMAC
+  HmacSignature::_sign(data) : string                    With SESSION_HMAC
+  HmacSignature::_hmacEquals(signature, data) : bool
+    -> EnvConfigException if SESSION_HMAC is under 32 characters
   PasswordHashingTrait: _hashPassword() (Argon2ID), _checkPassword()
   UserInputValidatorTrait: _sanitizeInput()
     -> htmlspecialchars(ENT_QUOTES | ENT_SUBSTITUTE, UTF-8)
@@ -739,7 +757,9 @@ HS256, signed with JWT_SECRET:
 
 --- 16.1 QueryBuilder (abstract) and DatabaseWrapper ---
 
-The first operation sets the query type; calls that do not fit it are ignored.
+The first operation sets the query type. Clauses can be called in any order.
+DatabaseQueryException is thrown for a missing table or operation, two different
+operations, a clause that does not fit the type, or an unsafe identifier.
 
   _table(string)                       Target table
   _select(string|array ...)            SELECT
@@ -753,16 +773,14 @@ The first operation sets the query type; calls that do not fit it are ignored.
   _join(string, string)                INNER JOIN, SELECT only
   _orderBy(string, "ASC"|"DESC")       SELECT only
   _limit(int)                          SELECT only
-  _send() : mixed                      Runs the query, resets the builder
+  _send() : mixed                      Runs the query, always resets the builder
 
   DatabaseWrapper adds _raw(string $query): direct execution, no parameters.
 
 Security:
   - Every value is bound through a prepared statement
-  - Table, WHERE, SET, JOIN and ORDER BY identifiers are checked by regex
-  - _select() and _insert() column names are NOT checked: never use user input
-  - An invalid WHERE column is skipped, not rejected: an UPDATE or DELETE could
-    then affect every row
+  - Table, WHERE, SET, INSERT, JOIN and ORDER BY identifiers are checked by regex
+  - _select() column names are NOT checked: never use user input
 
 
 --- 16.2 Drivers (Drivers/) ---
@@ -808,6 +826,7 @@ CacheFactory::_get(CacheAdapterEnum) : CacheInterface
 CacheAdapterEnum: FILES, APCU, REDIS, MEMCACHED (falls back to APCu)
 
 Apcu:   Memory shared by the workers of one server. _clear() empties everything.
+        Also atomic: _add(key, value, ttl), _increment(key, ttl)
 Files:  storage/cache/ or CACHE_FILES_PATH, {sha256(key)}.cache.json,
         content {"v": value, "e": expiration timestamp, 0 = never}
 Redis:  REDIS_ADDRESS, REDIS_PORT. Values are stored as strings: encode arrays
@@ -817,8 +836,8 @@ Redis:  REDIS_ADDRESS, REDIS_PORT. Values are stored as strings: encode arrays
 
   env://                        .env content (10 min)
   aether::routes::compiled//    Route table (1 h)
-  ratelimit://{ip}              Rate limiting
-  filtering://{method}:{ip}:{route}
+  ratelimit://{ip}:{window}     Rate limiting
+  filtering://{sha256}          Duplicate requests
   lb://roundrobin               Next backend index
   {backend name}                Backend::_saveCache()
 
@@ -926,11 +945,12 @@ module.yml descriptor (not read by the framework). Load it from App::_run().
 
 Entry: bin/aether, to run from bin/:  php aether {command}:{prototype} {args}
 
-  make:controller {Name}      Creates {Name}Controller.php
+  make:controller {Name}      Creates {Name}Controller.php ({Name} or Api/{Name}),
+                              refuses to overwrite an existing one
   make:file {path}
   make:folder {path}
   source:db {file.json}       Creates databases and tables from a JSON schema
-  source:script {path}        Runs a BaseScript located in ./bin/scripts/
+  source:script {path}        Runs a BaseScript located in bin/scripts/
   database:shell              Lists databases and tables (in progress)
   database:import | export    Stubs
   setup[:dev|:prod]           Runs the commands listed in ./Aetherfile[.dev|.prod]
@@ -982,7 +1002,9 @@ Stub: Main module class with an empty _onLoad().
   AetherException                 Base exception
   DatabaseConnectionException     PDO connection failure
   CacheRedisException             Missing Redis configuration
-  EnvConfigException              Missing or empty .env
+  DatabaseQueryException          Invalid query given to the QueryBuilder
+  EnvConfigException              Missing or empty .env, missing or short JWT_SECRET
+                                  or SESSION_HMAC
   RouterControllerException       Invalid controller, attribute or callable
   SessionConfigurationException   Missing session configuration
   ViewTemplateException           Invalid view path, missing template
@@ -1013,9 +1035,9 @@ benchmarks\BootTimeBench::_wrap(callable) : float     Duration in milliseconds
 25. INSTALLER (install.sh)
 ================================================================================
 
-  1. Clones the repository
+  1. Clones the repository, then removes its .git folder (history and remote)
   2. Asks for the app name and version
-  3. Services: Database, Event, Task, Http/Auth, Http/Session
+  3. Services: Database, Event, Task, Http/Auth (Http/Session is always kept)
      Modules: I18n, Analytics, CLI
      -> What is not selected is deleted
   4. Fills .env from .env.example, writes public/.htaccess, renames the folder
@@ -1128,17 +1150,11 @@ Load balancer:
 Application:
   - Modules are loaded before the kernel boot in App::_run(): a module using
     Aether() in _onLoad() (Analytics for example) needs the helpers loaded first
-  - HttpContext needs a User-Agent header, and fails on PATCH, OPTIONS and HEAD
-  - CsrfMiddleware never reads the X-CSRF-Token request header, and a non-JSON body
-    makes HttpParameterUnpacker fail
-  - PermissionLayer::_deletePermission() uses _ENV instead of $_ENV, so
-    UserInstance::_removePerm() fails
   - AuthApiController routes are not registered (section 13)
 
 CLI:
-  - make:controller still generates PHPDoc routes: replace them with #[Route]
-  - source:script looks for ./bin/scripts/, while bin/aether expects to run from
-    bin/
+  - bin/aether must be run from bin/
+  - setup does not stop on a failing command: AetherCLI errors exit with code 0
 
 Tests:
   - tests/bootstrap.php looks for modules in src/Aether/Modules/ instead of modules/

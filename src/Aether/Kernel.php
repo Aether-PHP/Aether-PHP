@@ -48,6 +48,9 @@ abstract class Kernel {
         self::$_mode = $_mode;
         self::$_state = $_state;
 
+        # - Fresh services for each run : nothing leaks between two requests of a persistent worker
+        self::$_services = new ServiceManager();
+
         # - Dev Env-related
         if (self::$_state === KernelStateEnum::STATE_DEV_ENV){
             error_reporting(E_ALL);

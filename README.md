@@ -56,7 +56,7 @@ Or manually:
 ```bash
 git clone https://github.com/Aether-PHP/Aether-PHP.git
 cd Aether-PHP
-cp .env.example .env      # then edit it
+cp .env.example .env      # then edit it, and fill SESSION_HMAC and JWT_SECRET (openssl rand -hex 32)
 php -S localhost:8000 -t public/
 ```
 
@@ -69,6 +69,7 @@ No `composer install`. No `npm`. No build step.
 | APCu | **Always** (`.env` loading, load balancer, rate limiting, route cache) |
 | PDO | Database |
 | cURL | HTTP client, load balancer |
+| Fileinfo | Uploaded files |
 | Redis | Redis cache adapter |
 
 ---
@@ -128,13 +129,13 @@ You extend the role you want, then choose it in `public/index.php`:
 class App extends Aether {
 
     public function _run() : void {
-        self::$_middlewares = [
+        $this->_middlewares = [
+            SecurityHeadersMiddleware::class,
+            CspMiddleware::class,
             MaintenanceMiddleware::class,
             RatelimitMiddleware::class,
             HttpFilteringMiddleware::class,
-            CsrfMiddleware::class,
-            SecurityHeadersMiddleware::class,
-            CspMiddleware::class
+            CsrfMiddleware::class
         ];
 
         ModuleFactory::_load([  ]);
@@ -233,7 +234,7 @@ class UserController extends Controller {
 
     #[Route( 'GET', '/{id}' )]
     public function show($id){
-        // GET /api/v1/users/123 → $id = "123" (HTML-escaped)
+        // GET /api/v1/users/123 → $id = "123" (raw : escape it when printing HTML)
         Aether()->_http()->_response()->_json(["id" => $id], 200)->_send();
     }
 
@@ -244,7 +245,8 @@ class UserController extends Controller {
 }
 ```
 
-- Methods: `GET`, `POST`, `PUT`, `DELETE`, `QUERY`
+- Methods: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `QUERY` (`HEAD` uses the `GET` route)
+- Unknown route: 404. Known route with the wrong method: 405, with an `Allow` header
 - `#[Base]` and `#[Route]` must be the first attribute of the class or method
 - The third argument of `#[Route]` lists the middlewares of that route
 - With `ENABLE_ROUTE_CACHING=1`, the route table is kept in APCu for one hour. Use `0` during development.
@@ -276,13 +278,13 @@ class LoggingMiddleware implements MiddlewareInterface {
 }
 ```
 
-Register it globally in `App::$_middlewares`, or on a single route.
+Register it globally in `$this->_middlewares` (in `App::_run()`), or on a single route. Keep `SecurityHeadersMiddleware` and `CspMiddleware` first, so that refusals (403, 429, 503...) get their headers too.
 
 | Middleware | Behavior |
 |---|---|
-| `RatelimitMiddleware` | Limits requests per IP (`RATELIMIT_MAX_LIMIT`, `RATELIMIT_SECOND_INTERVAL`) |
-| `HttpFilteringMiddleware` | Blocks identical non-GET requests repeated within a second |
-| `CsrfMiddleware` | Exposes a token in the `X-CSRF-Token` response header, expects it back as `csrf_token` in the JSON body |
+| `RatelimitMiddleware` | Limits requests per IP (`RATELIMIT_MAX_LIMIT`, `RATELIMIT_SECOND_INTERVAL`), else 429 with `Retry-After` |
+| `HttpFilteringMiddleware` | Blocks (409) strictly identical requests, body included, sent twice within a second by the same client. Safe methods are ignored |
+| `CsrfMiddleware` | Exposes a token in the `X-CSRF-Token` response header, expects it back in the `X-CSRF-Token` request header, or as `csrf_token` in a form or JSON body |
 | `AuthMiddleware` | Requires a logged in user |
 | `JwtMiddleware` | Requires a valid `Authorization: Bearer` token |
 | `SecurityHeadersMiddleware` | Frame, MIME sniffing, referrer, permissions and cross-origin headers |
@@ -316,6 +318,8 @@ $db->_table('posts')->_delete()->_where('id', 42)->_send();
 $taken = $db->_table('users')->_exist()->_where('email', $email)->_send();
 $total = $db->_table('users')->_count('id')->_where('active', 1)->_send();
 ```
+
+An invalid query (missing operation, unsafe column, misplaced clause...) throws a `DatabaseQueryException`.
 
 Values always go through prepared statements. Never build column names or `_raw()` queries from user input.
 
@@ -388,20 +392,26 @@ if (!is_null($response)){
     $response->_getStatus();
     $response->_getBody();
 }
+
+// With headers and a body : arrays are sent as JSON, strings as is
+Aether()->_http()->_request(HttpMethodEnum::POST, 'https://api.example.com/users')
+    ->_header('Authorization', 'Bearer ' . $token)
+    ->_body(['name' => 'Alex'])
+    ->_send();
 ```
 
-With `HTTP_ALLOW_PRIVATE=0`, the client refuses private and reserved addresses (SSRF protection). `.env.example` sets it to `1`: **change it to `0`** unless you need to reach internal services.
+With `HTTP_ALLOW_PRIVATE=0`, the client refuses private and reserved addresses, on every redirect too, and connects to the exact address it checked (SSRF and DNS rebinding protection). `.env.example` sets it to `1`: **change it to `0`** unless you need to reach internal services.
 
 ### Uploaded files
 
 ```php
 $file = Aether()->_http()->_file('avatar', ['png', 'jpg'], ['image/png', 'image/jpeg'], 1024 * 1024);
 
-if ($file->_checkExtensions() && $file->_checkMimeTypes() && $file->_checkSize())
-    $file->_save('../storage/' . $file->_genRandomName() . '.img');
+// false if the extension, MIME type or size is refused
+$saved = $file->_save('../storage/' . $file->_genRandomName() . '.img');
 ```
 
-The MIME type is the one declared by the client: do not rely on it alone.
+The MIME type is detected from the file's content, not from what the client declares. Both lists are required: an empty one refuses every file. The file is moved, not copied: it can only be saved once.
 
 ---
 
@@ -549,8 +559,8 @@ error_log($time . " ms");
 | Passwords | Argon2ID |
 | SQL injection | Prepared statements for every value |
 | CSRF | Per-session token, constant-time comparison, regenerated after use |
-| Sessions | HMAC-SHA256 signed values, HttpOnly and SameSite=Strict cookies, Secure on HTTPS |
-| JWT | HS256 only, expiration checked |
+| Sessions | HMAC-SHA256 signed values, HttpOnly and SameSite=Strict cookies, Secure on HTTPS, new id at login and logout, `SESSION_HMAC` of 32 characters minimum |
+| JWT | HS256 only, expiration checked, `JWT_SECRET` of 32 characters minimum |
 | SSRF | HTTP(S) only, private addresses blocked with `HTTP_ALLOW_PRIVATE=0` |
 | Load balancer | Fixed destinations, rewritten `X-Forwarded-*`, ambiguous requests rejected |
 | Headers | CSP, `X-Frame-Options: DENY`, `nosniff`, restrictive permissions policy |

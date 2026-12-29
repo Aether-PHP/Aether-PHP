@@ -32,31 +32,31 @@ spl_autoload_register(function ($class){
         if (str_starts_with($class, 'Aether\\Modules\\')){
 
             if (preg_match('/^Aether\\\\Modules\\\\([^\\\\]+)\\\\(.+)$/', $class, $matches)){
-                $file = '../modules/' . $matches[1] . '/src/' . str_replace('\\', '/', $matches[2]) . '.php';
+                $file = __DIR__ . '/modules/' . $matches[1] . '/src/' . str_replace('\\', '/', $matches[2]) . '.php';
                 if (file_exists($file)) return require_once $file;
             }
         }
 
-        $file = '../src/' . str_replace('\\', '/', $class) . '.php';
+        $file = __DIR__ . '/src/' . str_replace('\\', '/', $class) . '.php';
         if (file_exists($file)) return require_once $file;
 
     }
 
     # - Custom App Backend
     if (str_starts_with($class, 'App\\')) {
-        $file = '../app/' . str_replace('\\', '/', $class) . '.php';
+        $file = __DIR__ . '/app/' . str_replace('\\', '/', $class) . '.php';
         if (file_exists($file)) return require_once $file;
     }
 
     # - Benchmarks folder
     if (str_starts_with($class, 'benchmarks\\')) {
-        $file = '../' . str_replace('\\', '/', $class) . '.php';
+        $file = __DIR__ . '/' . str_replace('\\', '/', $class) . '.php';
         if (file_exists($file)) return require_once $file;
     }
 
     # - Scripts folder
     if (str_starts_with($class, 'bin\\')) {
-        $file = '../' . str_replace('\\', '/', $class) . '.php';
+        $file = __DIR__ . '/' . str_replace('\\', '/', $class) . '.php';
         if (file_exists($file)) return require_once $file;
     }
 

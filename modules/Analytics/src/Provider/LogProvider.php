@@ -80,10 +80,13 @@ final class LogProvider {
      * @return array|null
      */
     public function _retrieve(string $_key, string $_val) : ?array {
-        $data = $this->_getDatabase()
-            ->_select('*')
-            ->_where($_key, $_val)
-            ->_send();
+        $query = $this->_getDatabase()->_select('*');
+
+        # - No key : retrieve everything
+        if ($_key !== '')
+            $query->_where($_key, $_val);
+
+        $data = $query->_send();
 
         return $data;
     }

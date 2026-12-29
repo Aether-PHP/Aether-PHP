@@ -45,8 +45,8 @@ final class HttpContext {
 
     public function __construct(){
         $this->_ipaddr = $_SERVER['REMOTE_ADDR'];
-        $this->_useragent = $_SERVER['HTTP_USER_AGENT'];
-        $this->_method = HttpMethodEnum::{$_SERVER['REQUEST_METHOD']}->_make();
+        $this->_useragent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        $this->_method = HttpMethodEnum::from($_SERVER['REQUEST_METHOD'])->_make();
         $this->_route = $_SERVER['REQUEST_URI'];
     }
 

@@ -25,20 +25,21 @@ declare(strict_types=1);
 namespace Aether\Database;
 
 use Aether\Database\Drivers\DatabaseDriver;
+use Aether\Exception\DatabaseQueryException;
 
 abstract class QueryBuilder {
 
-    /** @var string|null $_type */
+    /** @var string|null $_type : select, insert, update, delete, drop, exist or count */
     private ?string $_type = null;
 
     /** @var string $_database */
     private string $_database;
 
-    /** @var string $_table */
-    private string $_table;
+    /** @var ?string $_table */
+    private ?string $_table = null;
 
-    /** @var string|array $_rows */
-    private string|array $_rows;
+    /** @var array $_rows */
+    private array $_rows = [];
 
     /** @var array $_wheres */
     private array $_wheres = [];
@@ -85,13 +86,11 @@ abstract class QueryBuilder {
      * @param string|array ...$_rows
      *
      * @return self
+     * @throws DatabaseQueryException
      */
     public function _select(string|array ...$_rows) : QueryBuilder {
-        if ($this->_type !== null) return $this;
-
-        $this->_rows = is_array($_rows[0]) ? $_rows[0] : $_rows;
-        $this->_type = "select";
-
+        $this->_setType("select");
+        $this->_rows = is_array($_rows[0] ?? null) ? $_rows[0] : $_rows;
         return $this;
     }
 
@@ -102,11 +101,7 @@ abstract class QueryBuilder {
      * @return self
      */
     public function _where(string $_key, mixed $_value) : QueryBuilder {
-        if (!in_array($this->_type, ["select", "update", "delete", "where", null, "exist", "count"]))
-            return $this;
-
         $this->_wheres[$_key] = $_value;
-        if ($this->_type === null) $this->_type = "where";
         return $this;
     }
 
@@ -115,12 +110,10 @@ abstract class QueryBuilder {
      * @param mixed $_value
      *
      * @return self
+     * @throws DatabaseQueryException
      */
     public function _insert(string $_key, mixed $_value) : QueryBuilder {
-        if ($this->_type !== "insert" && !is_null($this->_type))
-            return $this;
-
-        $this->_type = "insert";
+        $this->_setType("insert");
         $this->_inserts[$_key] = $_value;
         return $this;
     }
@@ -130,12 +123,10 @@ abstract class QueryBuilder {
      * @param mixed $_value
      *
      * @return self
+     * @throws DatabaseQueryException
      */
     public function _set(string $_key, mixed $_value) : QueryBuilder {
-        if ($this->_type !== "update" && !is_null($this->_type))
-            return $this;
-
-        $this->_type = "update";
+        $this->_setType("update");
         $this->_sets[$_key] = $_value;
         return $this;
     }
@@ -147,9 +138,6 @@ abstract class QueryBuilder {
      * @return self
      */
     public function _join(string $_table, string $_on) : QueryBuilder {
-        if ($this->_type !== "select")
-            return $this;
-
         $this->_joins[] = [
             'table' => $_table,
             'on' => $_on
@@ -159,58 +147,36 @@ abstract class QueryBuilder {
 
     /**
      * @return self
+     * @throws DatabaseQueryException
      */
-    public function _update() : QueryBuilder {
-        if ($this->_type !== null && $this->_type !== "update")
-            return $this;
-
-        $this->_type = "update";
-        return $this;
-    }
+    public function _update() : QueryBuilder { return $this->_setType("update"); }
 
     /**
      * @return self
+     * @throws DatabaseQueryException
      */
-    public function _exist() : QueryBuilder {
-        if ($this->_type !== null && $this->_type !== "exist")
-            return $this;
-
-        $this->_type = "exist";
-        return $this;
-    }
+    public function _exist() : QueryBuilder { return $this->_setType("exist"); }
 
     /**
      * @return self
+     * @throws DatabaseQueryException
      */
-    public function _delete() : QueryBuilder {
-        if ($this->_type !== null && $this->_type !== "delete")
-            return $this;
-
-        $this->_type = "delete";
-        return $this;
-    }
+    public function _delete() : QueryBuilder { return $this->_setType("delete"); }
 
     /**
      * @return self
+     * @throws DatabaseQueryException
      */
-    public function _drop() : QueryBuilder {
-        if ($this->_type !== null)
-            return $this;
-
-        $this->_type = "drop";
-        return $this;
-    }
+    public function _drop() : QueryBuilder { return $this->_setType("drop"); }
 
     /**
      * @param string $_col
      *
      * @return self
+     * @throws DatabaseQueryException
      */
     public function _count(string $_col = "*") : QueryBuilder {
-        if ($this->_type !== null && $this->_type !== "count")
-            return $this;
-
-        $this->_type = "count";
+        $this->_setType("count");
         $this->_countCol = $_col;
         return $this;
     }
@@ -220,16 +186,16 @@ abstract class QueryBuilder {
      * @param string $_order
      *
      * @return self
+     * @throws DatabaseQueryException
      */
     public function _orderBy(string $_field, string $_order = "ASC") : QueryBuilder {
-        if ($this->_type !== "select")
-            return $this;
+        $order = strtoupper($_order);
 
-        if (!in_array(strtoupper($_order), [ "ASC", "DESC" ]))
-            return $this;
+        if (!in_array($order, [ "ASC", "DESC" ], true))
+            $this->_fail("invalid order '{$_order}', ASC or DESC expected");
 
         $this->_orderBy = $_field;
-        $this->_orderByOrd = $_order;
+        $this->_orderByOrd = $order;
         return $this;
     }
 
@@ -239,15 +205,183 @@ abstract class QueryBuilder {
      * @return self
      */
     public function _limit(int $_limit) : QueryBuilder {
-        if ($this->_type !== "select")
-            return $this;
-
         $this->_limit = $_limit;
         return $this;
     }
 
     /**
-     * Sanitize a WHERE key to a valid PDO named placeholder
+     * Run the query. The builder is always reset afterwards, even if the query fails.
+     *
+     * @return mixed
+     * @throws DatabaseQueryException
+     */
+    public function _send() : mixed {
+        try {
+            $this->_checkClauses();
+
+            [$query, $params] = match ($this->_type){
+                "select" => $this->_buildSelect(),
+                "insert" => $this->_buildInsert(),
+                "update" => $this->_buildUpdate(),
+                "delete" => $this->_buildFiltered("DELETE FROM {$this->_table}"),
+                "drop" => [ "DROP TABLE {$this->_table}", [] ],
+                "exist" => $this->_buildFiltered("SELECT 1 FROM {$this->_table}", " LIMIT 1"),
+                "count" => $this->_buildFiltered("SELECT COUNT({$this->_countCol}) as _count FROM {$this->_table}"),
+            };
+
+            $result = $this->_driver->_query($query, $params);
+
+            return match ($this->_type){
+                "exist" => !empty($result),
+                "count" => (int) ($result[0]['_count'] ?? 0),
+                default => $result
+            };
+        } finally {
+            $this->_reset();
+        }
+    }
+
+    /**
+     * @param string $_type
+     *
+     * @return self
+     * @throws DatabaseQueryException
+     */
+    private function _setType(string $_type) : QueryBuilder {
+        if ($this->_type !== null && $this->_type !== $_type)
+            $this->_fail("a '{$this->_type}' query can not become a '{$_type}' query");
+
+        $this->_type = $_type;
+        return $this;
+    }
+
+    /**
+     * Refuse incomplete queries, and clauses that the query type would ignore
+     *
+     * @return void
+     * @throws DatabaseQueryException
+     */
+    private function _checkClauses() : void {
+        if ($this->_type === null)
+            $this->_fail("no operation provided (_select, _insert, _set, _delete...)");
+
+        if ($this->_table === null)
+            $this->_fail("no table provided");
+
+        $this->_checkIdentifier($this->_table);
+
+        if ($this->_wheres !== [] && in_array($this->_type, [ "insert", "drop" ], true))
+            $this->_fail("_where() can not be used with a '{$this->_type}' query");
+
+        if ($this->_type !== "select" && ($this->_joins !== [] || $this->_orderBy !== null || $this->_limit !== null))
+            $this->_fail("_join(), _orderBy() and _limit() can not be used with a '{$this->_type}' query");
+
+        if ($this->_type === "select" && $this->_rows === [])
+            $this->_fail("no column to select");
+
+        if ($this->_type === "update" && $this->_sets === [])
+            $this->_fail("no column to update");
+
+        if ($this->_type === "count" && $this->_countCol !== "*")
+            $this->_checkIdentifier($this->_countCol);
+    }
+
+    /**
+     * @return array [ query, params ]
+     * @throws DatabaseQueryException
+     */
+    private function _buildSelect() : array {
+        $query = "SELECT " . implode(", ", $this->_rows) . " FROM {$this->_table}";
+
+        # - JOINs
+        foreach ($this->_joins as $join){
+            $this->_checkIdentifier($join['table']);
+
+            if (!self::_isSafeJoinClause($join['on']))
+                $this->_fail("unsafe join clause '{$join['on']}'");
+
+            $query .= " INNER JOIN {$join['table']} ON {$join['on']}";
+        }
+
+        # - ORDERBY
+        $suffix = "";
+        if ($this->_orderBy !== null){
+            $this->_checkIdentifier($this->_orderBy);
+            $suffix .= " ORDER BY {$this->_orderBy} {$this->_orderByOrd}";
+        }
+
+        # - LIMIT
+        if ($this->_limit !== null)
+            $suffix .= " LIMIT {$this->_limit}";
+
+        return $this->_buildFiltered($query, $suffix);
+    }
+
+    /**
+     * @return array [ query, params ]
+     * @throws DatabaseQueryException
+     */
+    private function _buildInsert() : array {
+        $placeholders = [];
+        $params = [];
+
+        foreach ($this->_inserts as $key => $val){
+            $this->_checkIdentifier($key);
+            $ph = $this->_placeholder($key);
+            $placeholders[] = ":{$ph}";
+            $params[$ph] = $val;
+        }
+
+        $columns = implode(", ", array_keys($this->_inserts));
+        return [ "INSERT INTO {$this->_table} ({$columns}) VALUES (" . implode(", ", $placeholders) . ")", $params ];
+    }
+
+    /**
+     * @return array [ query, params ]
+     * @throws DatabaseQueryException
+     */
+    private function _buildUpdate() : array {
+        $sets = [];
+        $params = [];
+
+        foreach ($this->_sets as $key => $val){
+            $this->_checkIdentifier($key);
+            $ph = "set_" . $this->_placeholder($key);
+            $sets[] = "{$key} = :{$ph}";
+            $params[$ph] = $val;
+        }
+
+        [$query, $whereParams] = $this->_buildFiltered("UPDATE {$this->_table} SET " . implode(", ", $sets));
+        return [ $query, $params + $whereParams ];
+    }
+
+    /**
+     * Add the WHERE clause to a query
+     *
+     * @param string $_query
+     * @param string $_suffix
+     *
+     * @return array [ query, params ]
+     * @throws DatabaseQueryException
+     */
+    private function _buildFiltered(string $_query, string $_suffix = "") : array {
+        $wheres = [];
+        $params = [];
+
+        foreach ($this->_wheres as $key => $val){
+            # - Never skip an invalid column : an UPDATE or a DELETE would then affect every row
+            $this->_checkIdentifier($key);
+            $ph = $this->_placeholder($key);
+            $wheres[] = "{$key} = :{$ph}";
+            $params[$ph] = $val;
+        }
+
+        $clause = $wheres !== [] ? " WHERE " . implode(" AND ", $wheres) : "";
+        return [ $_query . $clause . $_suffix, $params ];
+    }
+
+    /**
+     * Sanitize a column name to a valid PDO named placeholder
      *
      * @param string $_key
      *
@@ -255,6 +389,17 @@ abstract class QueryBuilder {
      */
     private function _placeholder(string $_key) : string {
         return str_replace(['.', ' '], ['_', '_'], $_key);
+    }
+
+    /**
+     * @param string|int $_identifier PHP turns numeric array keys into integers
+     *
+     * @return void
+     * @throws DatabaseQueryException
+     */
+    private function _checkIdentifier(string|int $_identifier) : void {
+        if (!self::_isSafeIdentifier((string) $_identifier))
+            $this->_fail("unsafe identifier '{$_identifier}'");
     }
 
     /**
@@ -288,29 +433,24 @@ abstract class QueryBuilder {
     }
 
     /**
-     * Build the WHERE clause string and the corresponding params array
+     * @param string $_reason
      *
-     * @return array
+     * @return never
+     * @throws DatabaseQueryException
      */
-    private function _buildWheres() : array {
-        $wheres = [];
-        $params = [];
-
-        foreach ($this->_wheres as $key => $val){
-            if (!self::_isSafeIdentifier($key))
-                continue;
-
-            $placeholder = $this->_placeholder($key);
-            $wheres[] = "{$key} = :{$placeholder}";
-            $params[$placeholder] = $val;
-        }
-
-        $clause = !empty($wheres) ? " WHERE " . implode(" AND ", $wheres) : "";
-        return ['clause' => $clause, 'params' => $params];
+    private function _fail(string $_reason) : never {
+        $this->_reset();
+        throw new DatabaseQueryException("[QueryBuilder] - ERROR - {$_reason}.");
     }
 
+    /**
+     * The table is kept, so that a builder can be reused on the same table
+     *
+     * @return void
+     */
     private function _reset() : void {
         $this->_type = null;
+        $this->_rows = [];
         $this->_wheres = [];
         $this->_inserts = [];
         $this->_sets = [];
@@ -319,180 +459,5 @@ abstract class QueryBuilder {
         $this->_orderBy = null;
         $this->_orderByOrd = "";
         $this->_limit = null;
-    }
-
-    /**
-     * @return mixed
-     */
-    public function _send() : mixed {
-
-        # - SELECT
-        if ($this->_type === "select"){
-            if (!self::_isSafeIdentifier($this->_table)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "SELECT " . implode(", ", $this->_rows) . " FROM " . $this->_table;
-
-            # - JOINs
-            foreach ($this->_joins as $join){
-                if (!self::_isSafeIdentifier($join['table']) || !self::_isSafeJoinClause($join['on']))
-                    continue;
-
-                $query .= " INNER JOIN {$join['table']} ON {$join['on']}";
-            }
-
-            # - WHERE
-            ['clause' => $clause, 'params' => $params] = $this->_buildWheres();
-            $query .= $clause;
-
-            # - ORDERBY
-            if (!is_null($this->_orderBy) && self::_isSafeIdentifier($this->_orderBy))
-                $query .= " ORDER BY {$this->_orderBy} {$this->_orderByOrd}";
-
-            # - LIMIT
-            if (!is_null($this->_limit))
-                $query .= " LIMIT {$this->_limit}";
-
-            $result = $this->_driver->_query($query, $params);
-            $this->_reset();
-            return $result;
-        }
-
-        # - INSERT
-        else if ($this->_type === "insert"){
-            if ($this->_inserts === []){
-                $this->_reset();
-                return null;
-            }
-
-            if (!self::_isSafeIdentifier($this->_table)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "INSERT INTO " . $this->_table . " (";
-            $query .= implode(',', array_keys($this->_inserts)) . ") VALUES (:";
-            $query .= implode(", :", array_keys($this->_inserts)) . ")";
-
-            $result = $this->_driver->_query($query, $this->_inserts);
-            $this->_reset();
-            return $result;
-        }
-
-        # - UPDATE
-        else if ($this->_type === "update"){
-            if ($this->_sets === []){
-                $this->_reset();
-                return null;
-            }
-
-            if (!self::_isSafeIdentifier($this->_table)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "UPDATE " . $this->_table . " SET ";
-            $sets = [];
-
-            foreach ($this->_sets as $key => $val){
-                if (!self::_isSafeIdentifier($key))
-                    continue;
-
-                $ph = $this->_placeholder($key);
-                $sets[] = "{$key} = :set_{$ph}";
-            }
-            $query .= implode(", ", $sets);
-
-            # - WHERE
-            ['clause' => $clause, 'params' => $whereParams] = $this->_buildWheres();
-            $query .= $clause;
-
-            $params = [];
-            foreach ($this->_sets as $k => $v){
-                if (!self::_isSafeIdentifier($k))
-                    continue;
-
-                $ph = $this->_placeholder($k);
-                $params["set_{$ph}"] = $v;
-            }
-            foreach ($whereParams as $k => $v){
-                $params[$k] = $v;
-            }
-
-            $result = $this->_driver->_query($query, $params);
-            $this->_reset();
-            return $result;
-        }
-
-        # - DELETE
-        else if ($this->_type === "delete"){
-            if (!self::_isSafeIdentifier($this->_table)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "DELETE FROM " . $this->_table;
-
-            ['clause' => $clause, 'params' => $params] = $this->_buildWheres();
-            $query .= $clause;
-
-            $result = $this->_driver->_query($query, $params);
-            $this->_reset();
-            return $result;
-        }
-
-        # - DROP TABLE
-        else if ($this->_type === "drop"){
-            if (!self::_isSafeIdentifier($this->_table)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "DROP TABLE " . $this->_table;
-
-            $result = $this->_driver->_query($query, []);
-            $this->_reset();
-            return $result;
-        }
-
-        # - EXIST in TABLE
-        else if ($this->_type === "exist"){
-            if (!self::_isSafeIdentifier($this->_table)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "SELECT 1 FROM " . $this->_table;
-
-            ['clause' => $clause, 'params' => $params] = $this->_buildWheres();
-            $query .= $clause;
-            $query .= " LIMIT 1";
-
-            $result = $this->_driver->_query($query, $params);
-            $this->_reset();
-            return !empty($result);
-        }
-
-        # - COUNT
-        else if ($this->_type === "count"){
-            if (!self::_isSafeIdentifier($this->_table) || !self::_isSafeIdentifier($this->_countCol)){
-                $this->_reset();
-                return null;
-            }
-
-            $query = "SELECT COUNT({$this->_countCol}) as _count FROM " . $this->_table;
-
-            ['clause' => $clause, 'params' => $params] = $this->_buildWheres();
-            $query .= $clause;
-
-            $result = $this->_driver->_query($query, $params);
-            $this->_reset();
-            return !empty($result) ? (int) $result[0]['_count'] : 0;
-        }
-
-        $this->_reset();
-        return null;
     }
 }

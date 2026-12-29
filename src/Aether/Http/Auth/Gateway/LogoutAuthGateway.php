@@ -25,7 +25,6 @@ declare(strict_types=1);
 namespace Aether\Http\Auth\Gateway;
 
 use Aether\Http\Auth\AuthInstance;
-use Aether\Http\Auth\User\UserFactory;
 
 
 class LogoutAuthGateway extends AuthInstance implements AuthGatewayEventInterface {
@@ -52,7 +51,8 @@ class LogoutAuthGateway extends AuthInstance implements AuthGatewayEventInterfac
      * @return string
      */
     public function _onSuccess(array $_data) : string {
-        Aether()->_session()->_get()->_removeValue(UserFactory::SESSION_KEY);
+        # - Nothing from the authenticated session must survive : neither its data, nor its id
+        Aether()->_session()->_get()->_reset();
         return "user successfullly logged out.";
     }
 

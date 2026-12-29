@@ -52,13 +52,14 @@ final class EnvParser implements ParserInterface {
      * @return mixed
      */
     public function _decode(string $_content) : mixed {
-        $lines = array_filter(array_map('trim', explode(PHP_EOL, $_content)));
+        # - The file may come from another OS : its line endings do not depend on PHP_EOL
+        $lines = array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', $_content)));
         $env = [];
 
         foreach ($lines as $line){
             if (str_contains($line, '=')){
                 [$key, $value] = explode('=', $line, 2);
-                $env[trim($key)] = trim($value, '"\'');
+                $env[trim($key)] = trim(trim($value), '"\'');
             }
         }
         return $env;

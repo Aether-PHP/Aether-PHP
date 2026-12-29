@@ -60,10 +60,9 @@ final class DatabaseServiceHub {
      * @return DatabaseWrapper
      */
     private function _createConn(string $_dbname, DatabaseDriverEnum $_driver) : DatabaseWrapper {
-        if (isset($this->_databases[$_driver->value . '_' . $_dbname]))
-            return $this->_databases[$_driver->value . '_' . $_dbname];
+        $wrapper = $this->_databases[$_driver->value . '_' . $_dbname] ??= new DatabaseWrapper($_dbname, $_driver);
 
-        $this->_databases[$_driver->value . '_' . $_dbname] = $conn = new DatabaseWrapper($_dbname, $_driver);
-        return $conn;
+        # - The connection is shared, but each caller gets its own builder : two queries never mix their clauses
+        return clone $wrapper;
     }
 }

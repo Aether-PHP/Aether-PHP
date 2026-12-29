@@ -28,6 +28,8 @@ use Aether\Cache\CacheInterface;
 
 use function apcu_fetch;
 use function apcu_store;
+use function apcu_add;
+use function apcu_inc;
 use function apcu_delete;
 use function apcu_clear_cache;
 
@@ -68,6 +70,31 @@ class Apcu implements CacheInterface {
      */
     public function _set(string $_key, mixed $_value, int $_ttl = 0) : bool {
         return apcu_store($_key, $_value, $_ttl);
+    }
+
+    /**
+     * Store the value only if the key does not exist yet (atomic)
+     *
+     * @param string $_key
+     * @param mixed $_value
+     * @param int $_ttl
+     *
+     * @return bool
+     */
+    public function _add(string $_key, mixed $_value, int $_ttl = 0) : bool {
+        return apcu_add($_key, $_value, $_ttl);
+    }
+
+    /**
+     * Increment a counter, created at 1 if missing (atomic)
+     *
+     * @param string $_key
+     * @param int $_ttl only applied when the counter is created
+     *
+     * @return int|false
+     */
+    public function _increment(string $_key, int $_ttl = 0) : int|false {
+        return apcu_inc($_key, 1, $ok, $_ttl);
     }
 
     /**

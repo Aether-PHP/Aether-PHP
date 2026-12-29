@@ -51,7 +51,17 @@ class MakeCommand extends Command {
                 die(CliColorEnum::FG_RED->_paint("[MakeCommand:Controller] - Error - Missing controller name.") . PHP_EOL);
 
             $path = $this->_getExtra()[0];
-            $name = explode("/", $path)[count(explode("/", $path))-1];
+
+            # - Only these two folders are scanned by the router
+            if (!preg_match('/^(Api\/)?([A-Za-z_][A-Za-z0-9_]*)$/D', $path, $matches))
+                $this->_error("[MakeCommand:Controller] - Error - Invalid name. Expected {Name} or Api/{Name}.");
+
+            $name = $matches[2];
+            $namespace = $matches[1] === "" ? "App\\Controller" : "App\\Controller\\Api";
+            $file = _root("app/App/Controller/{$path}Controller.php");
+
+            if (file_exists($file))
+                $this->_error("[MakeCommand:Controller] - Error - Controller '{$path}' already exists.");
 
             $baseControllerContent = <<<'PHP'
             <?php
@@ -78,17 +88,15 @@ class MakeCommand extends Command {
             */
             declare(strict_types=1);
             
-            namespace App\Controller;
+            namespace {{NAMESPACE}};
             
             use Aether\Http\Router\Controller\Controller;
+            use Aether\Http\Router\Route\Route;
             
             
             class {{CLASSNAME}} extends Controller {
             
-                /**
-                 * [@method] => GET
-                 * [@route] => /{{ROUTE}}
-                 */
+                #[Route( 'GET', '/{{ROUTE}}' )]
                 public function {{FUNCNAME}}(){
                     echo "{{CLASSNAME}} route created.";
                 }
@@ -96,15 +104,14 @@ class MakeCommand extends Command {
             }
             PHP;
 
+            $baseControllerContent = str_replace("{{NAMESPACE}}", $namespace, $baseControllerContent);
             $baseControllerContent = str_replace("{{CLASSNAME}}", $name . "Controller", $baseControllerContent);
             $baseControllerContent = str_replace("{{FUNCNAME}}", strtolower($name), $baseControllerContent);
             $baseControllerContent = str_replace("{{ROUTE}}", strtolower($path), $baseControllerContent);
 
 
-            IOFile::_open(
-                IOTypeEnum::PHP,
-                "../app/App/Controller/{$path}Controller.php"
-            )->_write($baseControllerContent);
+            if (is_null(IOFile::_open(IOTypeEnum::PHP, $file)->_write($baseControllerContent)))
+                $this->_error("[MakeCommand:Controller] - Error - Could not create the controller.");
 
             echo CliColorEnum::FG_BRIGHT_GREEN->_paint("[MakeCommand:Controller] - Successfully created controller '{$name}'." . PHP_EOL);
             return true;

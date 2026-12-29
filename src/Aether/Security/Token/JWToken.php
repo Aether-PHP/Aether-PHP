@@ -24,6 +24,8 @@ declare(strict_types=1);
 
 namespace Aether\Security\Token;
 
+use Aether\Exception\EnvConfigException;
+
 
 final class JWToken {
 
@@ -35,6 +37,9 @@ final class JWToken {
 
     /** @var int DEFAULT_TTL — 1 hour */
     private const DEFAULT_TTL = 3600;
+
+    /** @var int MIN_SECRET_LENGTH — 256 bits, required for HS256 (RFC 7518) */
+    private const MIN_SECRET_LENGTH = 32;
 
 
     /**
@@ -173,11 +178,23 @@ final class JWToken {
      * @return string
      */
     private static function _sign(string $_data) : string {
+        return self::_base64UrlEncode(
+            hash_hmac(self::ALGORITHM, $_data, self::_getSecret(), true)
+        );
+    }
+
+    /**
+     * @return string
+     * @throws EnvConfigException
+     */
+    private static function _getSecret() : string {
         $secret = $_ENV['JWT_SECRET'] ?? '';
 
-        return self::_base64UrlEncode(
-            hash_hmac(self::ALGORITHM, $_data, $secret, true)
-        );
+        # - A missing or guessable secret would let anyone forge tokens
+        if (strlen($secret) < self::MIN_SECRET_LENGTH)
+            throw new EnvConfigException("[JWToken] - ERROR - JWT_SECRET is missing or shorter than " . self::MIN_SECRET_LENGTH . " characters. Generate one with : openssl rand -hex 32");
+
+        return $secret;
     }
 
     /**

@@ -45,13 +45,13 @@ class App extends Aether {
     public function _run() : void {
 
         # - Middlewares load
-        self::$_middlewares = [
+        $this->_middlewares = [
+            SecurityHeadersMiddleware::class,
+            CspMiddleware::class,
             MaintenanceMiddleware::class,
             RatelimitMiddleware::class,
             HttpFilteringMiddleware::class,
-            CsrfMiddleware::class,
-            SecurityHeadersMiddleware::class,
-            CspMiddleware::class
+            CsrfMiddleware::class
         ];
 
         # - Modules load

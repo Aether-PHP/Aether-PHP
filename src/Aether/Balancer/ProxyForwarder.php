@@ -118,6 +118,10 @@ class ProxyForwarder {
         curl_exec($curl);
         $errno = curl_errno($curl);
 
+        # - Saving new data in cache
+        $this->_backend->_incrementConnections();
+        $this->_backend->_saveCache();
+
         if (!$this->_started)
             return $this->_fail($errno === CURLE_OPERATION_TIMEDOUT ? 504 : 502, curl_error($curl));
 

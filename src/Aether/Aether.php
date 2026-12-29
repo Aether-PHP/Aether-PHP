@@ -45,7 +45,7 @@ class Aether extends Kernel {
 
 
     /** @var MiddlewareInterface[] $_middlewares */
-    public static array $_middlewares = [];
+    protected array $_middlewares = [];
 
 
     /**
@@ -60,7 +60,7 @@ class Aether extends Kernel {
         SessionHandler::_load();
 
         # - Middlewares Pipeline
-        Pipeline::_run(self::$_middlewares, function (){
+        Pipeline::_run($this->_middlewares, function (){
             # - Router Gateway : deliver correct controller for each route
             ControllerGateway::_link();
         });

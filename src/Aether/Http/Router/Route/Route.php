@@ -44,7 +44,7 @@ class Route implements RouteInterface {
     private array $_middlewares;
 
 
-    public function __construct(string $_method, string $_route, $_callable, array $_middlewares){
+    public function __construct(string $_method, string $_route, $_callable = null, array $_middlewares = []){
         $this->_method = $_method;
         $this->_route = $_route;
         $this->_callable = $_callable;

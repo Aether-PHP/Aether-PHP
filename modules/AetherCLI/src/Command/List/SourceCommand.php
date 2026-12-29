@@ -34,21 +34,27 @@ use Aether\Modules\AetherCLI\Script\BaseScript;
 class SourceCommand extends Command {
 
     /**
+     * Class name comes from the location inside bin/scripts/, whatever the way the path was written
+     *
      * @param string $_path
      *
-     * @return bool
+     * @return string|null null if the script is outside bin/scripts/
      */
-    private static function _isScriptPathAllowed(string $_path) : bool {
-        $scriptsRoot = realpath("./bin/scripts");
+    private static function _getScriptClass(string $_path) : ?string {
+        $scriptsRoot = realpath(_root("bin/scripts"));
         $scriptPath = realpath($_path);
 
         if ($scriptsRoot === false || $scriptPath === false)
-            return false;
+            return null;
 
         $scriptsRoot = rtrim(str_replace("\\", "/", $scriptsRoot), "/") . "/";
         $scriptPath = str_replace("\\", "/", $scriptPath);
 
-        return str_starts_with($scriptPath, $scriptsRoot);
+        if (!str_starts_with($scriptPath, $scriptsRoot))
+            return null;
+
+        $relative = preg_replace('/\.[^.]+$/', '', substr($scriptPath, strlen($scriptsRoot)));
+        return "bin\\scripts\\" . str_replace("/", "\\", $relative);
     }
 
     public function __construct(array $_extra){
@@ -76,12 +82,12 @@ class SourceCommand extends Command {
             if (strtolower(pathinfo($script, PATHINFO_EXTENSION)) !== 'php')
                 die(CliColorEnum::FG_RED->_paint("[SourceCommand] - Error - Source file '{$script}' needs to be a php file.") . PHP_EOL);
 
-            if (!self::_isScriptPathAllowed($script))
-                die(CliColorEnum::FG_RED->_paint("[SourceCommand] - Error - Provided script must be located in ./bin/scripts/.") . PHP_EOL);
+            $fullClass = self::_getScriptClass($script);
+
+            if (is_null($fullClass))
+                die(CliColorEnum::FG_RED->_paint("[SourceCommand] - Error - Provided script must be located in bin/scripts/.") . PHP_EOL);
 
             require_once realpath($script);
-
-            $fullClass = str_replace('/', "\\", preg_replace('/\.[^.]+$/', '', str_replace("\\", "/", $script)));
 
             if (!class_exists($fullClass))
                 die(CliColorEnum::FG_RED->_paint("[SourceCommand] - Error - Script class '{$fullClass}' not found. Check namespace/class name.") . PHP_EOL);

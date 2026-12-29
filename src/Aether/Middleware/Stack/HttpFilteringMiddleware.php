@@ -29,44 +29,60 @@ use Aether\Middleware\MiddlewareInterface;
 
 class HttpFilteringMiddleware implements MiddlewareInterface {
 
-    /** @var bool EXCLUDE_GET */
-    private const bool EXCLUDE_GET = true;
+    /** @var array SAFE_METHODS : repeating them has no side effect */
+    private const SAFE_METHODS = [ "GET", "HEAD", "OPTIONS", "QUERY" ];
+
+    /** @var int TTL : seconds */
+    private const TTL = 1;
 
 
     /**
      * @param callable $_next
      */
     public function _handle(callable $_next){
-        $cache = Aether()->_cache()->_apcu();
-
-        $ip = Aether()->_http()->_context()->_getIpaddr();
-        $method = Aether()->_http()->_context()->_getMethod();
-        $route = Aether()->_http()->_context()->_getRoute();
-
-        if (self::EXCLUDE_GET && $method->_getName() === "GET")
+        if (in_array($_SERVER['REQUEST_METHOD'], self::SAFE_METHODS, true))
             return $_next();
 
-        # - The goal here is to filter strange and repeated http requests
-        # - prevent from smuggling and duplicate requests
-        $key = "filtering://" . $method->_getName() . ":" . $ip . ':' . $route;
+        # - The goal here is to drop accidental duplicates (double click, client retry) :
+        # - only strictly identical requests, from the same client, are refused
+        $cache = Aether()->_cache()->_apcu();
+        $key = "filtering://" . self::_getFingerprint();
 
-        if ($cache->_has($key)){
+        # - _add() also fails when APCu is full : _has() makes sure it is a real duplicate
+        if (!$cache->_add($key, true, self::TTL) && $cache->_has($key)){
 
             if (str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')){
                 return Aether()->_http()->_response()->_json([
                     "status" => "error",
-                    "message" => "Flagged for two requests at the same time.",
-                ], 403)->_send();
+                    "message" => "Duplicate request.",
+                ], 409)->_send();
             }
 
             return Aether()->_http()->_response()->_html(
-                '<h1>403 - Forbidden</h1><p>Flagged for two requests at the same time.</p>', 403
+                '<h1>409 - Conflict</h1><p>Duplicate request.</p>', 409
             )->_send();
-
-        } else {
-            $cache->_set($key, true, 1);
         }
 
         $_next();
+    }
+
+    /**
+     * @return string
+     */
+    private static function _getFingerprint() : string {
+        # - php://input is empty for multipart bodies : fields and files are used instead (tmp_name changes every time)
+        $files = array_map(fn(array $_file) : array => array_diff_key($_file, [ "tmp_name" => true ]), $_FILES);
+
+        return hash("sha256", serialize([
+            $_SERVER['REMOTE_ADDR'],
+            session_id(),
+            $_SERVER['HTTP_AUTHORIZATION'] ?? '',
+            $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '',
+            $_SERVER['REQUEST_METHOD'],
+            $_SERVER['REQUEST_URI'],
+            hash_file("sha256", "php://input"),
+            $_POST,
+            $files
+        ]));
     }
 }

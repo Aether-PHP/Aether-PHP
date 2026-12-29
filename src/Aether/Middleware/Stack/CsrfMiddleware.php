@@ -44,11 +44,7 @@ final class CsrfMiddleware implements MiddlewareInterface {
         }
 
         # - Stricter verification when http req is POST|PUT|DELETE|PATCH
-        $submitted = Aether()->_http()->_context()->_getParameters(HttpParameterTypeEnum::PHP_INPUT)->_getAttribute("csrf_token")
-            ?? $_SERVER['HTTP_X_CSRF_TOKEN']
-            ?? '';
-
-        if (!CsrfToken::_verify($submitted)){
+        if (!CsrfToken::_verify(self::_getSubmittedToken())){
             http_response_code(403);
 
             if (str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')){
@@ -64,5 +60,25 @@ final class CsrfMiddleware implements MiddlewareInterface {
         }
 
         $_next();
+    }
+
+    /**
+     * Header first, then HTML form field, then JSON body
+     *
+     * @return string empty if no token was sent
+     */
+    private static function _getSubmittedToken() : string {
+        $candidates = [
+            $_SERVER['HTTP_X_CSRF_TOKEN'] ?? null,
+            $_POST['csrf_token'] ?? null,
+            Aether()->_http()->_parameters(HttpParameterTypeEnum::PHP_INPUT)->_getAttribute("csrf_token")
+        ];
+
+        foreach ($candidates as $token){
+            if (is_string($token) && $token !== '')
+                return $token;
+        }
+
+        return '';
     }
 }

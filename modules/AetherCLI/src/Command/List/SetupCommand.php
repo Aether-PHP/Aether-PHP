@@ -32,9 +32,6 @@ use Aether\Modules\AetherCLI\Command\Command;
 
 class SetupCommand extends Command {
 
-    /** @var string $_binPath */
-    private static $_binPath = "./bin/aether";
-
     /**
      * @param string $_line
      *
@@ -50,6 +47,24 @@ class SetupCommand extends Command {
             return false;
 
         return true;
+    }
+
+    /**
+     * Run AetherCLI in a new process, without any shell. Its output is displayed as is.
+     *
+     * @param string $_line
+     *
+     * @return bool
+     */
+    private static function _runLine(string $_line) : bool {
+        $args = array_filter(str_getcsv($_line, " ", '"', ""), fn(?string $_arg) : bool => (string) $_arg !== "");
+
+        # - Same php.ini as the current process, otherwise extensions (APCu) could be missing
+        $ini = php_ini_loaded_file();
+        $php = $ini === false ? [ PHP_BINARY ] : [ PHP_BINARY, "-c", $ini ];
+        $process = proc_open([ ...$php, _root("bin/aether"), ...array_values($args) ], [ STDIN, STDOUT, STDERR ], $pipes);
+
+        return $process !== false && proc_close($process) === 0;
     }
 
     public function __construct(array $_extra){
@@ -85,9 +100,7 @@ class SetupCommand extends Command {
                 die(CliColorEnum::FG_RED->_paint("[SetupCommand] - Error - Unsafe command detected in Aetherfile{$ext}.") . PHP_EOL);
 
             # - We keep it simple: setup file executes only AetherCLI commands (no shell features)
-            $cmd = self::$_binPath . " " . $line;
-
-            if (!shell_exec($cmd))
+            if (!self::_runLine($line))
                 return false;
         }
 

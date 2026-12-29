@@ -33,34 +33,28 @@ class RatelimitMiddleware implements MiddlewareInterface {
      * @param callable $_next
      */
     public function _handle(callable $_next){
-        $ip = $_SERVER['REMOTE_ADDR'];
-        $cache = Aether()->_cache()->_apcu();
-
-        $fromCache = $cache->_get("ratelimit://" . $ip);
-
         $maxlimit = (int)$_ENV["RATELIMIT_MAX_LIMIT"];
-        $secondInterval = (int)$_ENV["RATELIMIT_SECOND_INTERVAL"];
+        $secondInterval = max(1, (int)$_ENV["RATELIMIT_SECOND_INTERVAL"]);
 
-        if (!is_null($fromCache)){
-            if ($fromCache["req"] >= $maxlimit && time() < $fromCache['t'] + $secondInterval){
-                http_response_code(403);
-                $cache->_set("ratelimit://" . $ip, ["req" => $fromCache["req"], 't' => time()], 60 * 60);
+        # - One counter per IP and per time window : the increment is atomic, so simultaneous requests are all counted
+        $now = time();
+        $window = intdiv($now, $secondInterval);
+        $count = Aether()->_cache()->_apcu()->_increment("ratelimit://" . $_SERVER['REMOTE_ADDR'] . ":" . $window, $secondInterval);
 
-                if (str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')) {
-                    return Aether()->_http()->_response()->_json([
-                        "status" => "error",
-                        "message" => "RateLimiter flagged YOU !"
-                    ], 403)->_send();
-                }
+        if ($count !== false && $count > $maxlimit){
+            header("Retry-After: " . ($secondInterval - $now % $secondInterval));
 
-                return Aether()->_http()->_response()->_html('<h1>403 - Forbidden</h1><p>RateLimiter flagged YOU !</p>', 403)->_send();
+            if (str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')){
+                return Aether()->_http()->_response()->_json([
+                    "status" => "error",
+                    "message" => "RateLimiter flagged YOU !"
+                ], 429)->_send();
+            }
 
-            } else if (time() >= $fromCache['t'] + $secondInterval)
-                $cache->_set("ratelimit://" . $ip, ["req" => 1, 't' => time()], 60 * 60);
-            else
-                $cache->_set("ratelimit://" . $ip, ["req" => $fromCache["req"] + 1, 't' => $fromCache['t']], 60 * 60);
-        } else
-            $cache->_set("ratelimit://" . $ip, ["req" => 1, 't' => time()], 60 * 60);
+            return Aether()->_http()->_response()->_html(
+                '<h1>429 - Too Many Requests</h1><p>RateLimiter flagged YOU !</p>', 429
+            )->_send();
+        }
 
         $_next();
     }

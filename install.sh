@@ -9,7 +9,8 @@ REPO_URL="https://github.com/Aether-PHP/Aether-PHP.git"
 CLONE_DIR="Aether-PHP"
 
 # - Available choices (path relative to the project root)
-SERVICES_AVAILABLE=("Database" "Event" "Task" "Http/Auth" "Http/Session")
+# - Http/Session is not optional : the application role can not boot without it
+SERVICES_AVAILABLE=("Database" "Event" "Task" "Http/Auth")
 MODULES_AVAILABLE=("I18n" "Analytics" "CLI")
 
 # - Outputs usable later in the script (space separated)
@@ -122,7 +123,6 @@ env_default() {
         DATABASE_USERNAME) printf '%s' "root" ;;
         COOKIE_SESSION_TTL) printf '%s' "3600" ;;
         SESSION_FOLDER_PATH) printf '%s' "storage/sessions" ;;
-        SESSION_HMAC) random_hex 32 ;;
         SESSION_COOKIE_SECURE) printf '%s' "true" ;;
         ENABLE_ROUTE_CACHING) printf '%s' "false" ;;
         RATELIMIT_SECOND_INTERVAL) printf '%s' "60" ;;
@@ -130,7 +130,6 @@ env_default() {
         MAINTENANCE) printf '%s' "false" ;;
         REDIS_ADDRESS) printf '%s' "127.0.0.1" ;;
         REDIS_PORT) printf '%s' "6379" ;;
-        JWT_SECRET) random_hex 32 ;;
         JWT_TTL) printf '%s' "3600" ;;
         HTTP_FOLLOW_REDIRECTS) printf '%s' "false" ;;
         HTTP_ALLOW_PRIVATE) printf '%s' "false" ;;
@@ -141,6 +140,14 @@ env_default() {
 is_secret() {
     case "$1" in
         *PASSWORD*|*SECRET*|*HMAC*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Signing keys : always generated, a value shipped in .env.example is public
+is_generated() {
+    case "$1" in
+        SESSION_HMAC|JWT_SECRET) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -245,6 +252,9 @@ clone_repository() {
     command -v git > /dev/null 2>&1 || die "git is required but not installed."
     [[ -e "$CLONE_DIR" ]] && die "./$CLONE_DIR already exists, remove or rename it first."
     git clone --depth 1 "$REPO_URL" "$CLONE_DIR"
+
+    # - Aether-PHP is only a template : the new project must not inherit its git history nor its remote
+    rm -rf "${CLONE_DIR:?}/.git"
     ok "Repository cloned in ./$CLONE_DIR"
 }
 
@@ -312,7 +322,13 @@ fill_env() {
         write_default_env_example "$_example"
     fi
 
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
+    # - Read once before the loop : env_set rewrites the file, reading it at the same time could skip keys
+    local _lines=()
+    mapfile -t _lines < "$_example"
+
+    for _line in "${_lines[@]}"; do
+        _line="${_line%$'\r'}"
+
         if [[ "$_line" =~ ^#\ -\ (.+)$ ]]; then
             printf '\n  %s%s%s\n' "$C_BOLD" "${BASH_REMATCH[1]}" "$C_RESET"
             continue
@@ -320,6 +336,17 @@ fill_env() {
         [[ "$_line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
         _key="${BASH_REMATCH[1]}"
         _current="${BASH_REMATCH[2]}"
+        if is_generated "$_key"; then
+            _default="$(random_hex 32)"
+            while true; do
+                ask_secret _value "$_key (random key generated)" "$_default"
+                [[ ${#_value} -ge 32 ]] && break
+                warn "$_key must contain at least 32 characters."
+            done
+            env_set "$_example" "$_key" "$_value"
+            continue
+        fi
+
         _default="${_current:-$(env_default "$_key")}"
         if is_secret "$_key"; then
             ask_secret _value "$_key" "$_default"
@@ -327,7 +354,7 @@ fill_env() {
             ask _value "$_key" "$_default"
         fi
         env_set "$_example" "$_key" "$_value"
-    done < "$_example"
+    done
 
     mv "$_example" "$CLONE_DIR/.env"
     chmod 600 "$CLONE_DIR/.env"

@@ -78,4 +78,12 @@ class Session extends SessionSecurityLayer {
      */
     public function _regenerateId() : bool { return session_regenerate_id(true); }
 
+    /**
+     * @return bool
+     */
+    public function _reset() : bool {
+        $_SESSION = [];
+        return $this->_regenerateId();
+    }
+
 }

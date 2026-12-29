@@ -25,7 +25,6 @@ declare(strict_types=1);
 namespace Aether\Http\Auth\User\Permission;
 
 
-use const Aether\Auth\User\Permission\_ENV;
 
 class PermissionLayer {
 
@@ -76,9 +75,9 @@ class PermissionLayer {
         if (!is_string($_perm))
             $_perm = $_perm->value;
 
-        $this->_perms = array_filter($this->_perms, fn($_p) => $_p !== $_perm);
+        $this->_perms = array_values(array_filter($this->_perms, fn($_p) => $_p !== $_perm));
 
-        Aether()->_db()->_mysql($_ENV["AUTH_DATABASE_GATEWAY"])->_table(_ENV["AUTH_TABLE_GATEWAY"])
+        Aether()->_db()->_mysql($_ENV["AUTH_DATABASE_GATEWAY"])->_table($_ENV["AUTH_TABLE_GATEWAY"])
             ->_update()
             ->_set("perms", $this->_stringify())
             ->_where("uid", $uid)

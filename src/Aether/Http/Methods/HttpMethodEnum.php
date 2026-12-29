@@ -32,8 +32,6 @@ enum HttpMethodEnum : string {
     case QUERY = 'QUERY';
     case PUT = 'PUT';
     case DELETE = 'DELETE';
-
-    #TODO
     case PATCH = 'PATCH';
     case OPTIONS = 'OPTIONS';
     case HEAD = 'HEAD';
@@ -52,7 +50,10 @@ enum HttpMethodEnum : string {
             self::GET => new HttpGet(),
             self::QUERY => new HttpQuery(),
             self::PUT => new HttpPut(),
-            self::DELETE => new HttpDelete()
+            self::DELETE => new HttpDelete(),
+            self::PATCH => new HttpPatch(),
+            self::OPTIONS => new HttpOptions(),
+            self::HEAD => new HttpHead()
         };
     }
 }

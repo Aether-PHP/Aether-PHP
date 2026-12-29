@@ -22,26 +22,32 @@
 */
 declare(strict_types=1);
 
-namespace Aether\Config;
+namespace Aether\Http\Methods;
 
 
-interface Configable {
+final class HttpPatch extends HttpMethod {
 
-    /**
-     * Transform array to class - usefull if we need to import configuration later on
-     *
-     * @param array $_data
-     *
-     * @return Configable
-     */
-    public function _unpack(array $_data) : Configable;
+    public function __construct(){
+        parent::__construct(HttpMethodEnum::PATCH->value);
+    }
 
     /**
-     * Transform class to array - usefull if we need to export configuration later on
-     *
-     * @param Configable $config
-     *
-     * @return array
+     * @return bool
      */
-    public function _pack(Configable $config) : array;
+    public function _isSafe() : bool { return false; }
+
+    /**
+     * @return bool
+     */
+    public function _isCacheable() : bool { return false; }
+
+    /**
+     * @return bool
+     */
+    public function _allowsBody() : bool { return true; }
+
+    /**
+     * @return bool
+     */
+    public function _requiresBody() : bool { return true; }
 }

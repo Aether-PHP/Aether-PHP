@@ -80,6 +80,9 @@ class RegisterAuthGateway extends AuthInstance implements AuthGatewayEventInterf
             $user_db["perms"]
         );
 
+        # - Session fixation : the id known before the login must not become an authenticated one
+        Aether()->_session()->_get()->_regenerateId();
+
         Aether()->_session()->_get()->_setValue(
             UserFactory::SESSION_KEY, UserFactory::_toSession($user)
         );

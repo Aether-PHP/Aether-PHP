@@ -5,7 +5,10 @@ namespace Tests\Unit\Http\Methods;
 
 use Aether\Http\Methods\HttpDelete;
 use Aether\Http\Methods\HttpGet;
+use Aether\Http\Methods\HttpHead;
 use Aether\Http\Methods\HttpMethodEnum;
+use Aether\Http\Methods\HttpOptions;
+use Aether\Http\Methods\HttpPatch;
 use Aether\Http\Methods\HttpPost;
 use Aether\Http\Methods\HttpPut;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -19,6 +22,9 @@ final class HttpMethodEnumTest extends TestCase {
             [HttpMethodEnum::POST, HttpPost::class, false, false, true, true],
             [HttpMethodEnum::PUT, HttpPut::class, false, false, true, true],
             [HttpMethodEnum::DELETE, HttpDelete::class, false, false, true, false],
+            [HttpMethodEnum::PATCH, HttpPatch::class, false, false, true, true],
+            [HttpMethodEnum::OPTIONS, HttpOptions::class, true, false, true, false],
+            [HttpMethodEnum::HEAD, HttpHead::class, true, true, false, false],
         ];
     }
 

@@ -27,12 +27,9 @@ namespace Aether\Http\Router;
 use Aether\Exception\RouterControllerException;
 use Aether\Http\Router\Route\Route;
 use Aether\Middleware\Pipeline;
-use Aether\Security\UserInputValidatorTrait;
 
 
 final class Router {
-    use UserInputValidatorTrait;
-
 
     /** @var array[] $_routes */
     public $_routes = array(
@@ -40,6 +37,8 @@ final class Router {
         "POST" => [],
         "DELETE" => [],
         "PUT" => [],
+        "PATCH" => [],
+        "OPTIONS" => [],
         "QUERY" => []
     );
 
@@ -66,31 +65,73 @@ final class Router {
         $req_uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?? $_SERVER['REQUEST_URI'];
         $req_method = strtoupper($_SERVER['REQUEST_METHOD']);
 
-        if (!isset($this->_routes[$req_method]))
-            return false;
+        # - HEAD is a GET without body (RFC 9110) : the web server drops the body by itself
+        $lookup = $req_method === "HEAD" ? "GET" : $req_method;
 
-        foreach ($this->_routes[$req_method] as $route){
-            if ($route instanceof Route){
+        foreach ($this->_routes[$lookup] ?? [] as $route){
+            $params = $this->_match($route, $req_uri);
 
-                # - Case 1 : URI == route - ex: uri:(/test) route:(/test)
-                if (trim($req_uri, '/') == trim($route->_getRoute(), '/')){
-                    $this->_execute($route);
-                    return true;
-                }
-
-                # - Case 2 : URI contains params
-                $path = preg_replace('#{([\w])+}#', '([^/]+)', trim($route->_getRoute(), '/'));
-                $path_to_match = "#^$path$#";
-
-                if (preg_match_all($path_to_match, trim($req_uri, '/'), $params)){
-                    $this->_execute($route, $params);
-                    return true;
-                }
+            if (!is_null($params)){
+                $this->_execute($route, $params);
+                return true;
             }
         }
 
-        header("HTTP/1.1 404 Not Found", true, 404);
+        # - The route may exist with other methods : 405, else 404
+        $allowed = $this->_getAllowedMethods($req_uri);
+
+        if ($allowed !== []){
+            http_response_code(405);
+            header("Allow: " . implode(", ", $allowed));
+            return false;
+        }
+
+        http_response_code(404);
         return false;
+    }
+
+
+    /**
+     * @param Route $route
+     * @param string $_uri
+     *
+     * @return array|null URI params, null if the route does not match
+     */
+    private function _match(Route $route, string $_uri) : ?array {
+        $uri = trim($_uri, '/');
+        $path = trim($route->_getRoute(), '/');
+
+        # - Case 1 : URI == route - ex: uri:(/test) route:(/test)
+        if ($uri === $path)
+            return [];
+
+        # - Case 2 : URI contains params
+        $path_to_match = "#^" . preg_replace('#{([\w])+}#', '([^/]+)', $path) . "$#";
+
+        return preg_match_all($path_to_match, $uri, $params) ? $params : null;
+    }
+
+
+    /**
+     * @param string $_uri
+     *
+     * @return string[] methods accepted by this URI
+     */
+    private function _getAllowedMethods(string $_uri) : array {
+        $allowed = [];
+
+        foreach ($this->_routes as $method => $routes){
+            foreach ($routes as $route){
+                if (is_null($this->_match($route, $_uri)))
+                    continue;
+
+                $allowed[] = $method;
+                if ($method === "GET") $allowed[] = "HEAD";
+                break;
+            }
+        }
+
+        return $allowed;
     }
 
 
@@ -110,7 +151,7 @@ final class Router {
 
             foreach($_params as $key => $value){
                 if ($key != 0)
-                    array_push($matches, $this->_sanitizeInput($value[0]));
+                    array_push($matches, $value[0]);
             }
 
             if (is_callable($callable))

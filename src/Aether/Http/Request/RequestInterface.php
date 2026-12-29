@@ -44,6 +44,33 @@ interface RequestInterface {
      */
     public function _getMethod() : HttpMethod;
 
+    /**
+     * Add a header, or replace it if already set.
+     *
+     * @param string $_name
+     * @param string $_value
+     *
+     * @return self
+     */
+    public function _header(string $_name, string $_value) : self;
+
+    /**
+     * Add several headers (name => value).
+     *
+     * @param array $_headers
+     *
+     * @return self
+     */
+    public function _headers(array $_headers) : self;
+
+    /**
+     * Set request body : arrays are sent as JSON, strings are sent as is.
+     *
+     * @param string|array $_body
+     *
+     * @return self
+     */
+    public function _body(string|array $_body) : self;
 
     /**
      * Send HTTP request to $_destination.

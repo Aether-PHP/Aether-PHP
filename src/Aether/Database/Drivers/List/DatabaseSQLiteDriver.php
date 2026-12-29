@@ -32,9 +32,6 @@ use PDO;
 
 final class DatabaseSQLiteDriver extends DatabaseDriver {
 
-    /** @var PDO $_conn */
-    private PDO $_conn;
-
     public function __construct(){
         parent::__construct(DatabaseDriverEnum::SQLITE);
     }
@@ -85,38 +82,6 @@ final class DatabaseSQLiteDriver extends DatabaseDriver {
         }
 
         return $path;
-    }
-
-    /**
-     * @param mixed $value
-     *
-     * @return int
-     */
-    private function _detectPdoType(mixed $value) : int {
-        return match (true){
-            is_int($value) => PDO::PARAM_INT,
-            is_bool($value) => PDO::PARAM_BOOL,
-            is_null($value) => PDO::PARAM_NULL,
-            default => PDO::PARAM_STR,
-        };
-    }
-
-    /**
-     * @param string $query
-     * @param array $params
-     *
-     * @return mixed
-     */
-    public function _query(string $query, array $params = []) : mixed {
-        $stmt = $this->_conn->prepare($query);
-
-        foreach ($params as $key => $value){
-            $paramKey = str_starts_with($key, ':') ? $key : ':' . $key;
-            $stmt->bindValue($paramKey, $value, $this->_detectPdoType($value));
-        }
-
-        $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**

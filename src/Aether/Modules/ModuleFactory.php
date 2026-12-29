@@ -49,7 +49,7 @@ abstract class ModuleFactory {
             $class->_onLoad();
         }
 
-        self::$_modules = array_merge(self::$_modules, $_modules);
+        self::$_modules = array_unique(array_merge(self::$_modules, $_modules));
     }
 
     /**

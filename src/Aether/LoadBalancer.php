@@ -42,10 +42,10 @@ use Aether\Balancer\Strategy\BalancingStrategyInterface;
 class LoadBalancer extends Kernel {
 
     /** @var BackendPool $_pool */
-    public static BackendPool $_pool;
+    protected BackendPool $_pool;
 
     /** @var string $_strategy */
-    private static string $_strategy;
+    private string $_strategy;
 
 
     /**
@@ -54,7 +54,7 @@ class LoadBalancer extends Kernel {
      * @return void
      */
     public function _strategy(string $_strategy) : void {
-        self::$_strategy ??= $_strategy;
+        $this->_strategy = $_strategy;
     }
 
     /**
@@ -63,7 +63,7 @@ class LoadBalancer extends Kernel {
      * @return void
      */
     public function _backends(array $_backends) : void {
-        self::$_pool ??= new BackendPool($_backends);
+        $this->_pool = new BackendPool($_backends);
     }
 
     /**
@@ -74,7 +74,7 @@ class LoadBalancer extends Kernel {
     protected function _runCore(KernelStateEnum $_state) : void {
         $this->__init(KernelModeEnum::MODE_LOADBALANCER, $_state);
 
-        $supposedStrategy = new self::$_strategy(self::$_pool);
+        $supposedStrategy = new $this->_strategy($this->_pool);
         if (!$supposedStrategy instanceof BalancingStrategyInterface)
             return;
 

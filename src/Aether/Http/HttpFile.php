@@ -24,9 +24,6 @@ declare(strict_types=1);
 
 namespace Aether\Http;
 
-use Aether\IO\IOFile;
-use Aether\IO\IOTypeEnum;
-
 
 final class HttpFile {
 
@@ -67,11 +64,12 @@ final class HttpFile {
         if ($this->_fileData === [] || $this->_allowedExtensions === [])
             return false;
 
-        return in_array(pathinfo($this->_fileData["name"], PATHINFO_EXTENSION), $this->_allowedExtensions);
+        $extension = strtolower(pathinfo($this->_fileData["name"], PATHINFO_EXTENSION));
+        return in_array($extension, array_map(strtolower(...), $this->_allowedExtensions), true);
     }
 
     /**
-     * Check the file's mime type
+     * Check the file's real mime type, detected from its content (the one sent by the client is ignored)
      *
      * @return bool
      */
@@ -79,7 +77,8 @@ final class HttpFile {
         if ($this->_fileData === [] || $this->_allowedMimeTypes === [])
             return false;
 
-        return in_array($this->_fileData["type"], $this->_allowedMimeTypes, true);
+        $mime = (new \finfo(FILEINFO_MIME_TYPE))->file($this->_fileData["tmp_name"]);
+        return $mime !== false && in_array($mime, $this->_allowedMimeTypes, true);
     }
 
     /**
@@ -95,7 +94,8 @@ final class HttpFile {
     }
 
     /**
-     * Save the temp file to a real location
+     * Move the temp file to a real location, only if extension, mime type and size are all valid.
+     * -> The file is never loaded in memory, and can only be saved once.
      *
      * @param string $_path
      * @param bool $_override
@@ -103,17 +103,17 @@ final class HttpFile {
      * @return bool
      */
     public function _save(string $_path, bool $_override = false) : bool {
-        if ($this->_fileData === [])
+        if (!$this->_checkExtensions() || !$this->_checkMimeTypes() || !$this->_checkSize())
             return false;
 
-        $file = IOFile::_open(IOTypeEnum::OTHER, $_path);
-
-        if (!is_null($file->_read()) && !$_override)
+        if (!$_override && file_exists($_path))
             return false;
 
-        if (is_null($file->_write(file_get_contents($this->_fileData["tmp_name"]))))
+        if (!move_uploaded_file($this->_fileData["tmp_name"], $_path))
             return false;
 
+        # - The temp file does not exist anymore : next checks must fail properly
+        $this->_fileData = [];
         return true;
     }
 

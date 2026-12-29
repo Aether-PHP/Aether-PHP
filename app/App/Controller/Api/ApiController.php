@@ -38,7 +38,7 @@ class ApiController extends Controller {
         Aether()->_http()->_response()->_json([
             "name" => $_ENV["PROJECT_NAME"] . " backend | Powered by Aether-PHP framework.",
             "version" => 1.0,
-            "description" => "Backend API v1 for " . $_ENV["PROJECT_NAME"],
+            "description" => "Backend API v1 for " . Aether()->_config()->_get("PROJECT_NAME"),
             "routes" => array(
                 [
                     "method" => "GET",
@@ -49,21 +49,6 @@ class ApiController extends Controller {
                     "method" => "GET",
                     "path" => "/api/v1/test",
                     "description" => "Test Route for API"
-                ],
-                [
-                    "method" => "POST",
-                    "path" => "/api/v1/auth/login",
-                    "description" => "Auth Login route"
-                ],
-                [
-                    "method" => "POST",
-                    "path" => "/api/v1/auth/register",
-                    "description" => "Auth Register route"
-                ],
-                [
-                    "method" => "POST",
-                    "path" => "/api/v1/auth/logout",
-                    "description" => "Auth Logout route"
                 ]
             )
         ], 200)->_send();

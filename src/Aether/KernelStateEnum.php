@@ -27,7 +27,7 @@ namespace Aether;
 enum KernelStateEnum : int {
 
     case STATE_DEV_ENV = 0;
-    case SATET_PROD_ENV = 1;
+    case STATE_PROD_ENV = 1;
     case STATE_MIGRATING_ENV = 2;
 
 }

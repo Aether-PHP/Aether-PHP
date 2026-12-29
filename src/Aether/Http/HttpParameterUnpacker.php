@@ -35,9 +35,11 @@ class HttpParameterUnpacker {
      * The goal here is to extract data from streams to translate it to accessible array.
      */
     public function __construct(HttpParameterTypeEnum $_type){
-        if ($_type === HttpParameterTypeEnum::PHP_INPUT)
-            $this->_decoded = json_decode(file_get_contents('php://input'), true);
-        elseif ($_type === HttpParameterTypeEnum::POST_INPUT)
+        if ($_type === HttpParameterTypeEnum::PHP_INPUT){
+            # - The body may be empty, or not JSON at all (HTML forms)
+            $decoded = json_decode(file_get_contents('php://input'), true);
+            $this->_decoded = is_array($decoded) ? $decoded : [];
+        } elseif ($_type === HttpParameterTypeEnum::POST_INPUT)
             $this->_decoded = $_POST;
         elseif ($_type === HttpParameterTypeEnum::GET_INPUT)
             $this->_decoded = $_GET;

@@ -6,6 +6,7 @@ namespace Tests\Unit\Database;
 use Aether\Database\Drivers\DatabaseDriver;
 use Aether\Database\Drivers\DatabaseDriverEnum;
 use Aether\Database\QueryBuilder;
+use Aether\Exception\DatabaseQueryException;
 use PHPUnit\Framework\TestCase;
 
 final class QueryBuilderTest extends TestCase {
@@ -32,29 +33,27 @@ final class QueryBuilderTest extends TestCase {
         $this->assertSame(['email' => 'hello@aether.test'], $driver->queries[0]['params']);
     }
 
-    public function testInsertWithoutValuesReturnsNull(): void {
+    public function testQueryWithoutOperationIsRejected(): void {
         $driver = new FakeDatabaseDriver();
         $queryBuilder = $this->makeQueryBuilder($driver);
 
-        $result = $queryBuilder
+        $this->expectException(DatabaseQueryException::class);
+
+        $queryBuilder
             ->_table('users')
             ->_send();
-
-        $this->assertNull($result);
-        $this->assertCount(0, $driver->queries);
     }
 
     public function testUnsafeTableNameIsRejected(): void {
         $driver = new FakeDatabaseDriver();
         $queryBuilder = $this->makeQueryBuilder($driver);
 
-        $result = $queryBuilder
+        $this->expectException(DatabaseQueryException::class);
+
+        $queryBuilder
             ->_table('users;DROP TABLE users')
             ->_select('id')
             ->_send();
-
-        $this->assertNull($result);
-        $this->assertCount(0, $driver->queries);
     }
 
     public function testWherePlaceholderSanitizesDotInColumnName(): void {

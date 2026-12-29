@@ -26,6 +26,7 @@ namespace Aether\Database\Drivers;
 
 use Aether\Config\ProjectConfig;
 use Aether\Utils\IdsMap;
+use PDO;
 
 
 abstract class DatabaseDriver implements DatabaseConnectable {
@@ -35,6 +36,9 @@ abstract class DatabaseDriver implements DatabaseConnectable {
 
     /** @var DatabaseDriverEnum $_driver */
     protected DatabaseDriverEnum $_driver;
+
+    /** @var PDO $_conn : opened by _connect() */
+    protected PDO $_conn;
 
     public function __construct(DatabaseDriverEnum $driver){
         $this->_driver = $driver;
@@ -76,7 +80,31 @@ abstract class DatabaseDriver implements DatabaseConnectable {
      *
      * @return mixed
      */
-    abstract public function _query(string $query, array $params) : mixed;
+    public function _query(string $query, array $params) : mixed {
+        $stmt = $this->_conn->prepare($query);
+
+        foreach ($params as $key => $value){
+            $paramKey = str_starts_with($key, ':') ? $key : ':' . $key;
+            $stmt->bindValue($paramKey, $value, $this->_detectPdoType($value));
+        }
+
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * @param mixed $value
+     *
+     * @return int
+     */
+    private function _detectPdoType(mixed $value) : int {
+        return match (true){
+            is_int($value) => PDO::PARAM_INT,
+            is_bool($value) => PDO::PARAM_BOOL,
+            is_null($value) => PDO::PARAM_NULL,
+            default => PDO::PARAM_STR,
+        };
+    }
 
     /**
      * @param string $_string
